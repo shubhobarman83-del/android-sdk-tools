@@ -1,0 +1,304 @@
+name: build-matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: 'AOSP tags: "all" for every platform-tools tag in AOSP, or a comma-separated list'
+        type: string
+        required: true
+        default: 'all'
+      release:
+        description: 'Publish standard and jniLibs archives to GitHub Releases'
+        type: boolean
+        default: true
+  push:
+    tags:
+      - 'platform-tools-*'
+
+permissions:
+  contents: write
+
+env:
+  LINK: static
+  NDK_VERSION: r30
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+
+jobs:
+  matrix:
+    name: resolve tags
+    runs-on: ubuntu-24.04
+    outputs:
+      tags: ${{ steps.tags.outputs.tags }}
+    steps:
+      - name: Parse tag list
+        id: tags
+        shell: bash
+        env:
+          INPUT_TAGS: ${{ inputs.tags }}
+          PUSH_TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          raw = os.environ.get('INPUT_TAGS') or os.environ.get('PUSH_TAG') or ''
+          tags = []
+          if raw.strip().lower() == 'all':
+              import urllib.request
+              url = 'https://android.googlesource.com/platform/build/+refs/tags?format=JSON'
+              with urllib.request.urlopen(url, timeout=60) as response:
+                  text = response.read().decode('utf-8')
+              # Gitiles prefixes its JSON with ")]}'"
+              payload = json.loads(text[text.find('{'):])
+              tags = [
+                  name for name in payload
+                  if re.fullmatch(r'platform-tools-[0-9]+\.[0-9]+\.[0-9]+', name)
+              ]
+              tags.sort(key=lambda name: tuple(
+                  int(part) for part in name[len('platform-tools-'):].split('.')))
+              # AOSP 36.0.0/37.0.0 are release tags, not platform-tools tags.
+              tags.extend(['android-16.0.0_r1', 'android-17.0.0_r1'])
+          else:
+              for item in raw.split(','):
+                  tag = item.strip()
+                  if tag and tag not in tags:
+                      tags.append(tag)
+          if not tags:
+              raise SystemExit('no AOSP tags supplied')
+          for tag in tags:
+              if not re.fullmatch(r'[0-9A-Za-z._+-]+', tag):
+                  raise SystemExit('invalid AOSP tag: {!r}'.format(tag))
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write('tags=' + json.dumps(tags) + '\n')
+          print('tags:', ', '.join(tags))
+          PY
+
+  build:
+    name: build (${{ matrix.tag }}, ${{ matrix.arch }})
+    needs: matrix
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJSON(needs.matrix.outputs.tags) }}
+        arch:
+          - arm64-v8a
+          - armeabi-v7a
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build bison flex patch
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Setup Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch == 'arm64-v8a' && 'aarch64-linux-android' || 'armv7-linux-androideabi' }}
+
+      - name: Setup NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: false
+
+      - name: Resolve tool version
+        env:
+          TAG: ${{ matrix.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            platform-tools-*) version="${TAG#platform-tools-}" ;;
+            android-16.0.0_r1) version=36.0.0 ;;
+            android-17.0.0_r1) version=37.0.0 ;;
+            *) version="$TAG" ;;
+          esac
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "tool version: $version"
+
+      - name: Restore source cache
+        id: source-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            src
+            !src/**/.git
+            host-tools
+          key: sources-${{ matrix.tag }}-${{ hashFiles('repository.json', 'get_source.py', 'build.py', 'patches/**') }}
+
+      - name: Fetch sources
+        if: steps.source-cache.outputs.cache-hit != 'true'
+        run: python3 get_source.py --tags ${{ matrix.tag }} --build-number "$VERSION"
+
+      - name: Build host protoc
+        if: steps.source-cache.outputs.cache-hit != 'true'
+        run: python3 build.py --protoc-only --protoc-output host-tools/protoc
+
+      - name: Save source cache
+        if: steps.source-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            src
+            !src/**/.git
+            host-tools
+          key: sources-${{ matrix.tag }}-${{ hashFiles('repository.json', 'get_source.py', 'build.py', 'patches/**') }}
+
+      - name: Verify Python entry points
+        run: python3 -m py_compile get_source.py build.py tools/package_jni.py
+
+      - name: Build static tools
+        env:
+          ARCH: ${{ matrix.arch }}
+          TAG: ${{ matrix.tag }}
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$ARCH" = armeabi-v7a ]; then
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+          fi
+          case "$ARCH" in
+            arm64-v8a)   canonical=aarch64 ;;
+            armeabi-v7a) canonical=arm ;;
+            *) echo "::error::unsupported ABI $ARCH"; exit 1 ;;
+          esac
+          echo "CANONICAL=$canonical" >> "$GITHUB_ENV"
+          python3 build.py \
+            --toolchain=ndk \
+            --arch=${{ matrix.arch }} \
+            --link=static \
+            --protoc=host-tools/protoc \
+            --output-dir=dist \
+            --target aapt aapt2 aidl zipalign dexdump adb fastboot \
+            -- -DSDK_TERMUX_USB=ON 2>&1 | tee build.log
+
+      - name: Check binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="build/ndk-static-${CANONICAL}/bin"
+          for binary in \
+            "$dir/build-tools/aapt" \
+            "$dir/build-tools/aapt2" \
+            "$dir/build-tools/aidl" \
+            "$dir/build-tools/zipalign" \
+            "$dir/build-tools/dexdump" \
+            "$dir/platform-tools/adb" \
+            "$dir/platform-tools/fastboot"; do
+            test -x "$binary" || { echo "::error::missing $binary"; exit 1; }
+          done
+          file "$dir/build-tools/aapt2" "$dir/platform-tools/adb"
+
+      - name: Package jniLibs archive
+        shell: bash
+        env:
+          TAG: ${{ matrix.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          python3 tools/package_jni.py \
+            --arch "$ARCH" \
+            --tag "$TAG" \
+            --version "$VERSION" \
+            --build-dir "build/ndk-static-${CANONICAL}" \
+            --out-dir dist
+
+      - name: Upload standard archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: standard-${{ matrix.tag }}-${{ matrix.arch }}
+          path: dist/android-sdk-tools-static-*.zip
+          if-no-files-found: error
+
+      - name: Upload jniLibs archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: jni-${{ matrix.tag }}-${{ matrix.arch }}
+          path: dist/android-sdk-tools-jni-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+      - name: Upload failure log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: log-${{ matrix.tag }}-${{ matrix.arch }}
+          path: build.log
+          if-no-files-found: ignore
+
+  release:
+    name: release (${{ matrix.tag }})
+    needs: [ matrix, build ]
+    if: ${{ always() && (github.event_name == 'push' || inputs.release) }}
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: release-${{ matrix.tag }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJSON(needs.matrix.outputs.tags) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download archives
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: '*-${{ matrix.tag }}-*'
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ matrix.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          case "$TAG" in
+            platform-tools-*) VERSION="${TAG#platform-tools-}" ;;
+            android-16.0.0_r1) VERSION=36.0.0 ;;
+            android-17.0.0_r1) VERSION=37.0.0 ;;
+            *) VERSION="$TAG" ;;
+          esac
+          archives=(dist/*.zip)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "::warning::no archives for $TAG (a matrix leg failed)"
+            exit 0
+          fi
+          python3 tools/release_index.py \
+            --version "$VERSION" \
+            --dist dist \
+            --out dist/index.json \
+            --repo "$GITHUB_REPOSITORY"
+          ls -l "${archives[@]}" dist/index.json
+          printf 'AOSP source: %s\nSDK tools version: %s\n\nBuilt for arm64-v8a and armeabi-v7a.\n' "$TAG" "$VERSION" > notes.md
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release edit "$VERSION" --title "$VERSION" --notes-file notes.md
+            gh release upload "$VERSION" "${archives[@]}" dist/index.json --clobber
+          else
+            git tag -f "$VERSION" "$GITHUB_SHA"
+            git push --force origin "refs/tags/$VERSION"
+            gh release create "$VERSION" "${archives[@]}" dist/index.json \
+              --title "$VERSION" \
+              --notes-file notes.md \
+              --verify-tag
+          fi
