@@ -1,0 +1,60 @@
+{
+  "schema": 2,
+  "default_arches": [
+    "arm64-v8a",
+    "armeabi-v7a"
+  ],
+  "google_repository_xml": "https://dl.google.com/android/repository/repository2-3.xml",
+  "default_build_tools_min_major": 28,
+  "default_platforms_min_api": 21,
+  "versions": [
+    {
+      "version": "37.0.0",
+      "aosp_tag": "android-17.0.0_r1",
+      "source": "local",
+      "ndk": "r30",
+      "api": 30,
+      "notes": "Native AOSP build from this repository's main tree (Android 17 + NDK r30)"
+    },
+    {
+      "version": "36.0.0",
+      "aosp_tag": "android-16.0.0_r1",
+      "source": "upstream",
+      "upstream_repo": "lzhiyong/android-sdk-tools",
+      "upstream_ref": "36.0.0",
+      "ndk": "r29",
+      "api": 30,
+      "notes": "Native AOSP build with 36.0.0 CMake/patch recipe (Android 16 + NDK r29)"
+    },
+    {
+      "version": "35.0.2",
+      "aosp_tag": "platform-tools-35.0.2",
+      "source": "upstream",
+      "upstream_repo": "lzhiyong/android-sdk-tools",
+      "upstream_ref": "35.0.2",
+      "ndk": "r27c",
+      "api": 30,
+      "notes": "Native AOSP build with 35.0.2 CMake/patch recipe (NDK r27c)"
+    },
+    {
+      "version": "34.0.3",
+      "aosp_tag": "platform-tools-34.0.3",
+      "source": "upstream",
+      "upstream_repo": "lzhiyong/android-sdk-tools",
+      "upstream_ref": "34.0.3",
+      "ndk": "r26d",
+      "api": 30,
+      "notes": "Native AOSP build with 34.0.3 CMake/patch recipe (NDK r26d)"
+    },
+    {
+      "version": "33.0.3",
+      "aosp_tag": "platform-tools-33.0.3",
+      "source": "upstream",
+      "upstream_repo": "lzhiyong/android-sdk-tools",
+      "upstream_ref": "33.0.3",
+      "ndk": "r25c",
+      "api": 30,
+      "notes": "Native AOSP build with 33.0.3 CMake/patch recipe (NDK r25c); also supplies ARM binaries for legacy build-tools 28-32"
+    }
+  ]
+}

@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+#
+# Copyright © 2022 Github Lzhiyong
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# pylint: disable=not-callable, line-too-long, no-else-return
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+VERSION_HEADER = ROOT / 'patches/misc/platform_tools_version.h'
+# replacements of files in the lib directory of zig, same relative paths
+ZIG_PATCH_DIR = ROOT / 'patches/musl/zig/lib'
+
+
+def tools_version():
+    """read PLATFORM_TOOLS_VERSION from patches/misc/platform_tools_version.h"""
+    text = VERSION_HEADER.read_text()
+    match = re.search(r'^\s*#define\s+PLATFORM_TOOLS_VERSION\s+"([^"]+)"', text, re.M)
+    if match is None:
+        sys.exit('can not find PLATFORM_TOOLS_VERSION in {}'.format(VERSION_HEADER))
+    return match.group(1)
+
+
+def check(command):
+    if shutil.which(command) is None:
+        sys.exit('please install the {} package'.format(command))
+
+
+def clone(repo, default_branch, retries):
+    path = ROOT / repo['path']
+    if path.exists():
+        return '{} already exists, skip'.format(repo['path'])
+    # a repo can pin its own branch/tag (e.g. zlib), otherwise use the AOSP tag
+    branch = repo.get('branch', default_branch)
+    command = ['git', 'clone', '-q', '-c', 'advice.detachedHead=false',
+               '--depth', '1', '--branch', branch, repo['url'], str(path)]
+    for attempt in range(1, retries + 1):
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode == 0:
+            return 'cloned {} ({})'.format(repo['path'], branch)
+        shutil.rmtree(path, ignore_errors=True)
+        if attempt < retries:
+            time.sleep(5 * attempt)
+    raise RuntimeError('failed to clone {} ({}):\n{}'.format(repo['url'], branch, result.stderr))
+
+
+def replace_in_file(path, old, new):
+    path = ROOT / path
+    if path.exists():
+        text = path.read_text()
+        if old in text:
+            path.write_text(text.replace(old, new))
+
+
+def apply_patch(patch):
+    """apply a patch file if it is applicable, the patch files of this project
+    use different path prefixes, so try both the project root and src/"""
+    for workdir in (ROOT, ROOT / 'src'):
+        base = ['patch', '-p1', '-s', '-f', '-d', str(workdir), '-i', str(patch)]
+        if subprocess.run(base + ['-N', '--dry-run'], capture_output=True).returncode == 0:
+            subprocess.run(base + ['-N'], check=True)
+            return 'applied'
+        if subprocess.run(base + ['-R', '--dry-run'], capture_output=True).returncode == 0:
+            return 'already applied'
+    return 'not applicable for this version, skipped'
+
+
+def cloned_tag(default):
+    """the tag actually checked out in src/soong, sources which are already
+    cloned are not updated, so --tags may not match them"""
+    result = subprocess.run(['git', '-C', str(ROOT / 'src/soong'), 'describe', '--tags', '--exact-match'],
+                            capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else default
+
+
+def build_number_type(value):
+    # it becomes a C string in a char[128]
+    if not re.fullmatch(r'[0-9A-Za-z._+-]{1,127}', value):
+        raise argparse.ArgumentTypeError('only 1-127 characters of 0-9 A-Z a-z . _ + - are allowed')
+    return value
+
+
+def set_build_number(number):
+    """set the build number of adb, fastboot etc."""
+    path = ROOT / 'src/soong/cc/libbuildversion/libbuildversion.cpp'
+    text, count = re.subn(r'(\bsoong_build_number\s*\[\s*\d*\s*\]\s*=\s*)[^;]+;',
+                          lambda m: '{}"{}";'.format(m.group(1), number), path.read_text(), count=1)
+    if count == 0:
+        sys.exit('can not find soong_build_number in {}'.format(path))
+    if text != path.read_text():
+        path.write_text(text)
+    print('build number: {}'.format(number))
+
+
+def zig_lib_dir(zig):
+    result = subprocess.run([zig, 'env'], capture_output=True, text=True)
+    # zig env prints JSON before 0.15 and ZON afterwards
+    match = re.search(r'(?:"lib_dir"|\.lib_dir)\s*[:=]\s*"([^"]+)"', result.stdout)
+    if result.returncode != 0 or match is None:
+        sys.exit('can not get the lib directory from "{} env"'.format(zig))
+    # a relative path is relative to the current directory
+    return Path(match.group(1)).resolve()
+
+
+def patch_zig(zig):
+    """make the musl of zig work on Android, it changes the zig installation,
+    the original files are kept as *.orig"""
+    lib_dir = zig_lib_dir(zig)
+    print('patching zig: {}'.format(lib_dir))
+    for source in sorted(ZIG_PATCH_DIR.rglob('*.c')):
+        name = source.relative_to(ZIG_PATCH_DIR)
+        target = lib_dir / name
+        # a new file would not be compiled, this zig has a different layout
+        if not target.is_file():
+            print('  {}: not found in zig, skipped'.format(name))
+            continue
+        if target.read_bytes() == source.read_bytes():
+            print('  {}: already applied'.format(name))
+            continue
+        backup = target.with_name(target.name + '.orig')
+        try:
+            if not backup.exists():
+                shutil.copy2(target, backup)
+            shutil.copyfile(source, target)
+        except PermissionError:
+            sys.exit('no permission to write {}'.format(target.parent))
+        print('  {}: applied'.format(name))
+
+
+def is_version_patch(path):
+    """patches/<version>/... is applied only for that exact AOSP tag"""
+    try:
+        relative = path.resolve().relative_to((ROOT / 'patches').resolve())
+    except ValueError:
+        return False
+    first = relative.parts[0] if relative.parts else ''
+    # Keep the existing shared patch groups (misc, musl, rust, termux, ...)
+    # global; only tag-shaped directories are version scoped.
+    return first.startswith(('platform-tools-', 'android-', 'androidx-'))
+
+
+def apply_version_patches(tags):
+    if not tags or '/' in tags or '\\' in tags or tags in ('.', '..'):
+        return
+    directory = ROOT / 'patches' / tags
+    if not directory.is_dir():
+        return
+    for patch in sorted(directory.rglob('*.patch')):
+        print('version patch {}: {}'.format(
+            patch.relative_to(ROOT), apply_patch(patch)))
+
+
+def patches(tags, build_number=None):
+    inc = ROOT / 'src/incremental_delivery/sysprop/include'
+    inc.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / 'patches/misc/IncrementalProperties.sysprop.h', inc)
+    shutil.copy2(ROOT / 'patches/misc/IncrementalProperties.sysprop.cpp', inc.parent)
+
+    shutil.copy2(ROOT / 'patches/misc/deployagent.inc', ROOT / 'src/adb/fastdeploy/deployagent')
+    shutil.copy2(ROOT / 'patches/misc/deployagentscript.inc', ROOT / 'src/adb/fastdeploy/deployagent')
+
+    shutil.copy2(VERSION_HEADER, ROOT / 'src/soong/cc/libbuildversion/include')
+    set_build_number(build_number or cloned_tag(tags))
+
+    aapt2 = 'src/base/tools/aapt2/'
+    replace_in_file(aapt2 + 'ApkInfo.proto', 'frameworks/base/tools/aapt2/Resources.proto', 'Resources.proto')
+    replace_in_file(aapt2 + 'Resources.proto', 'frameworks/base/tools/aapt2/Configuration.proto', 'Configuration.proto')
+    replace_in_file(aapt2 + 'ResourcesInternal.proto', 'frameworks/base/tools/aapt2/Configuration.proto', 'Configuration.proto')
+    replace_in_file(aapt2 + 'ResourcesInternal.proto', 'frameworks/base/tools/aapt2/Resources.proto', 'Resources.proto')
+
+    replace_in_file('src/abseil-cpp/CMakeLists.txt', '/usr/src/googletest', '${CMAKE_SOURCE_DIR}/src/googletest')
+
+    # symlink googletest to boringssl/**/googletest
+    dest = ROOT / 'src/boringssl/src/third_party/googletest'
+    if dest.parent.exists() and not dest.exists():
+        dest.symlink_to(ROOT / 'src/googletest')
+
+    # Shared patches are tried against every AOSP tag; a patch that does not
+    # match is skipped.  Version-scoped patches live in patches/<tag>/ and are
+    # never applied to another tag, so adding a new tag cannot break old ones.
+    for patch in sorted((ROOT / 'patches').rglob('*.patch')):
+        if is_version_patch(patch):
+            continue
+        print('patch {}: {}'.format(patch.relative_to(ROOT), apply_patch(patch)))
+    apply_version_patches(tags)
+
+    # termux-usb support of adb/fastboot
+    subprocess.run([sys.executable, str(ROOT / 'patches/termux/apply_termux.py')], check=True)
+
+
+def main():
+    version = tools_version()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--tags', default='platform-tools-{}'.format(version),
+                        help='git tag or branch of the AOSP repositories, default is platform-tools-{} '
+                             '(from patches/misc/platform_tools_version.h)'.format(version))
+    parser.add_argument('--jobs', type=int, default=8, help='clone N repositories in parallel')
+    parser.add_argument('--retries', type=int, default=3, help='retry times of a failed clone')
+    parser.add_argument('--skip-patch', action='store_true', help='only clone, do not patch the sources')
+    parser.add_argument('--build-number', type=build_number_type,
+                        help='version suffix of adb, fastboot etc, default is the cloned tag')
+    parser.add_argument('--zig', default=shutil.which('zig'),
+                        help='zig whose musl sources are patched, default is the zig in PATH')
+    parser.add_argument('--skip-zig-patch', action='store_true', help='do not modify the zig installation')
+    parser.add_argument('--zig-patch-only', action='store_true', help='only patch zig, no AOSP sources')
+    args = parser.parse_args()
+
+    if args.zig_patch_only:
+        if not args.zig:
+            sys.exit('can not find zig, please set --zig')
+        patch_zig(args.zig)
+        return
+
+    # check necessary packages
+    for command in ('git', 'patch', 'go', 'bison', 'flex', 'cargo'):
+        check(command)
+
+    repos = json.loads((ROOT / 'repository.json').read_text())
+    print('fetching sources: {}'.format(args.tags))
+    errors = []
+    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        futures = [pool.submit(clone, repo, args.tags, args.retries) for repo in repos]
+        for future in as_completed(futures):
+            try:
+                print(future.result(), flush=True)
+            except RuntimeError as e:
+                errors.append(str(e))
+    if errors:
+        sys.exit('\n'.join(errors))
+
+    if not args.skip_patch:
+        patches(args.tags, args.build_number)
+        if args.zig and not args.skip_zig_patch:
+            patch_zig(args.zig)
+
+    print('download success!!')
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,454 @@
+name: build-matrix
+
+on:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: 'Native AOSP versions: "all" (37.0.0..33.0.3), "none" (reuse released binaries), or comma-separated'
+        type: string
+        required: true
+        default: 'all'
+      build_tools:
+        description: 'Official build-tools to repack for ARM: "all-major" (28..latest), "every", "none", "28-36", or list'
+        type: string
+        required: true
+        default: 'all-major'
+      platforms:
+        description: 'Slim SDK platforms (android.jar): "21-latest", "none", or comma-separated APIs (e.g. 28-36)'
+        type: string
+        required: true
+        default: '21-latest'
+      arches:
+        description: 'Comma-separated Android ABIs (arm64-v8a,armeabi-v7a,x86_64,x86)'
+        type: string
+        required: true
+        default: 'arm64-v8a,armeabi-v7a'
+      release:
+        description: 'Publish all native, build-tools, platforms, and catalog/versions.json to GitHub Releases'
+        type: boolean
+        default: true
+  push:
+    tags:
+      - 'platform-tools-*'
+
+permissions:
+  contents: write
+
+env:
+  LINK: static
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+
+jobs:
+  matrix:
+    name: resolve versions
+    runs-on: ubuntu-24.04
+    outputs:
+      has_native: ${{ steps.resolve.outputs.has_native }}
+      arches_csv: ${{ steps.resolve.outputs.arches_csv }}
+      build_matrix: ${{ steps.resolve.outputs.build_matrix }}
+      release_matrix: ${{ steps.resolve.outputs.release_matrix }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve version & architecture matrix
+        id: resolve
+        shell: bash
+        env:
+          INPUT_VERSIONS: ${{ inputs.versions }}
+          INPUT_ARCHES: ${{ inputs.arches }}
+          PUSH_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSIONS="${INPUT_VERSIONS:-$PUSH_TAG}"
+          ARCHES="${INPUT_ARCHES:-arm64-v8a,armeabi-v7a}"
+          python3 tools/resolve_matrix.py \
+            --config versions.json \
+            --versions "$VERSIONS" \
+            --arches "$ARCHES"
+
+  build:
+    name: native (${{ matrix.version }}, ${{ matrix.arch }}, NDK ${{ matrix.ndk }})
+    needs: matrix
+    if: needs.matrix.outputs.has_native == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.build_matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Checkout version recipe (${{ matrix.upstream_repo }}@${{ matrix.upstream_ref }})
+        if: matrix.source == 'upstream'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.upstream_repo }}
+          ref: ${{ matrix.upstream_ref }}
+          path: build-tree
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build bison flex patch file cmake
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Setup Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch == 'arm64-v8a' && 'aarch64-linux-android' || matrix.arch == 'armeabi-v7a' && 'armv7-linux-androideabi' || matrix.arch == 'x86_64' && 'x86_64-linux-android' || 'i686-linux-android' }}
+
+      - name: Setup NDK ${{ matrix.ndk }}
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ matrix.ndk }}
+          add-to-path: false
+
+      - name: Compute build-tree cache key
+        id: cache-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/run_version_build.py \
+            --step cache-key \
+            --workdir "${{ matrix.workdir }}" \
+            --version "${{ matrix.version }}" \
+            --aosp-tag "${{ matrix.aosp_tag }}"
+
+      - name: Restore source & protoc cache
+        id: source-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ matrix.cache_src }}
+            !${{ matrix.cache_src }}/**/.git
+            host-tools
+          key: ${{ steps.cache-key.outputs.key }}
+
+      - name: Fetch AOSP sources (${{ matrix.aosp_tag }})
+        if: steps.source-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/run_version_build.py \
+            --step fetch \
+            --workdir "${{ matrix.workdir }}" \
+            --version "${{ matrix.version }}" \
+            --aosp-tag "${{ matrix.aosp_tag }}" \
+            --log-file build.log
+
+      - name: Build host protoc
+        if: steps.source-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/run_version_build.py \
+            --step protoc \
+            --workdir "${{ matrix.workdir }}" \
+            --version "${{ matrix.version }}" \
+            --aosp-tag "${{ matrix.aosp_tag }}" \
+            --protoc-output host-tools/protoc \
+            --log-file build.log
+
+      - name: Save source & protoc cache
+        if: steps.source-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ matrix.cache_src }}
+            !${{ matrix.cache_src }}/**/.git
+            host-tools
+          key: ${{ steps.cache-key.outputs.key }}
+
+      - name: Build static tools & package jniLibs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/run_version_build.py \
+            --step build \
+            --workdir "${{ matrix.workdir }}" \
+            --version "${{ matrix.version }}" \
+            --aosp-tag "${{ matrix.aosp_tag }}" \
+            --arch "${{ matrix.arch }}" \
+            --ndk "${{ steps.ndk.outputs.ndk-path }}" \
+            --api "${{ matrix.api }}" \
+            --protoc host-tools/protoc \
+            --dist-dir dist \
+            --log-file build.log
+          ls -lh dist/
+
+      - name: Upload built archives
+        uses: actions/upload-artifact@v7
+        with:
+          name: archive-${{ matrix.version }}-${{ matrix.arch }}
+          path: |
+            dist/android-sdk-tools-static-*.zip
+            dist/android-sdk-tools-jni-*.zip
+          if-no-files-found: error
+
+      - name: Upload failure log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: log-${{ matrix.version }}-${{ matrix.arch }}
+          path: build.log
+          if-no-files-found: ignore
+
+  release:
+    name: release native (${{ matrix.version }})
+    needs: [ matrix, build ]
+    if: ${{ always() && needs.matrix.outputs.has_native == 'true' && (github.event_name == 'push' || inputs.release) }}
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: release-${{ matrix.version }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.matrix.outputs.release_matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download archives for ${{ matrix.version }}
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: 'archive-${{ matrix.version }}-*'
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub Release ${{ matrix.version }}
+        id: pub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ matrix.version }}
+          AOSP_TAG: ${{ matrix.aosp_tag }}
+          NDK_VER: ${{ matrix.ndk }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(dist/*.zip)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "::warning::no archives built for $VERSION (all matrix legs failed)"
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 tools/release_index.py \
+            --version "$VERSION" \
+            --tag "$AOSP_TAG" \
+            --dist dist \
+            --out dist/index.json \
+            --repo "$GITHUB_REPOSITORY"
+          ls -lh "${archives[@]}" dist/index.json
+          printf 'Native SDK tools version: %s\nAOSP source tag: %s\nNDK version: %s\n\nIncludes static binaries and jniLibs (.so) archives with SHA-256 index.\n' \
+            "$VERSION" "$AOSP_TAG" "$NDK_VER" > notes.md
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release edit "$VERSION" --title "$VERSION" --notes-file notes.md
+            gh release upload "$VERSION" "${archives[@]}" dist/index.json --clobber
+          else
+            git tag -f "$VERSION" "$GITHUB_SHA"
+            git push --force origin "refs/tags/$VERSION"
+            gh release create "$VERSION" "${archives[@]}" dist/index.json \
+              --title "$VERSION" \
+              --notes-file notes.md \
+              --verify-tag
+          fi
+          cp dist/index.json "dist/index-${VERSION}.json"
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release index for catalog
+        if: steps.pub.outputs.published == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: index-${{ matrix.version }}
+          path: dist/index-${{ matrix.version }}.json
+          if-no-files-found: ignore
+
+  repack-sdk:
+    name: repack all build-tools (28..latest) & platforms (21..latest)
+    needs: [ matrix, build, release ]
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && (inputs.build_tools != 'none' || inputs.platforms != 'none') }}
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: repack-sdk
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Download freshly built native archives
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: 'archive-*'
+          path: raw-artifacts
+
+      - name: Organize native zips (plus fallback to existing GitHub Releases)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p native-zips
+          # 1. Copy archives produced during this workflow run
+          if [ -d raw-artifacts ]; then
+            for dir in raw-artifacts/archive-*; do
+              [ -d "$dir" ] || continue
+              base=$(basename "$dir")
+              # archive-<version>-<arch>
+              ver=$(echo "$base" | sed -E 's/^archive-(.+)-(arm64-v8a|armeabi-v7a|x86_64|x86)$/\1/')
+              mkdir -p "native-zips/$ver"
+              cp -n "$dir"/android-sdk-tools-static-*.zip "native-zips/$ver/" 2>/dev/null || true
+            done
+          fi
+          # 2. Fallback: fetch any already-released native zips from this repo
+          for ver in $(python3 -c 'import json; print(" ".join(v["version"] for v in json.load(open("versions.json"))["versions"]))'); do
+            if [ -z "$(ls -A "native-zips/$ver"/android-sdk-tools-static-*.zip 2>/dev/null || true)" ]; then
+              mkdir -p "native-zips/$ver"
+              gh release download "$ver" -p 'android-sdk-tools-static-*.zip' -D "native-zips/$ver" --clobber 2>/dev/null || true
+            fi
+          done
+          find native-zips -name '*.zip' -exec ls -lh {} + || true
+
+      - name: Repack official Google build-tools & slim platforms
+        env:
+          BT_SPEC: ${{ inputs.build_tools }}
+          PLAT_SPEC: ${{ inputs.platforms }}
+          ARCHES_CSV: ${{ needs.matrix.outputs.arches_csv }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/repack_sdk.py \
+            --native-dir native-zips \
+            --build-tools "$BT_SPEC" \
+            --platforms "$PLAT_SPEC" \
+            --arches "$ARCHES_CSV" \
+            --repo "$GITHUB_REPOSITORY" \
+            --out-dir repacked
+
+      - name: Publish build-tools & platforms releases
+        if: ${{ inputs.release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          # Publish each repacked build-tools version under tag build-tools-<ver>
+          if [ -d repacked/build-tools ]; then
+            for ver_dir in repacked/build-tools/*/; do
+              ver=$(basename "$ver_dir")
+              tag="build-tools-${ver}"
+              files=("$ver_dir"*.zip "$ver_dir"index.json)
+              [ "${#files[@]}" -gt 0 ] || continue
+              printf 'Android SDK Build-Tools %s (ARM64/ARMv7 mobile repack)\n\nOfficial Google JARs (d8.jar, apksigner.jar, core-lambda-stubs.jar) paired with static native ARM binaries.\nExtract directly into `$ANDROID_HOME/build-tools/%s/`.\n' \
+                "$ver" "$ver" > bt-notes.md
+              if gh release view "$tag" >/dev/null 2>&1; then
+                gh release edit "$tag" --title "Build-Tools $ver" --notes-file bt-notes.md
+                gh release upload "$tag" "${files[@]}" --clobber
+              else
+                git tag -f "$tag" "$GITHUB_SHA"
+                git push --force origin "refs/tags/$tag"
+                gh release create "$tag" "${files[@]}" \
+                  --title "Build-Tools $ver" \
+                  --notes-file bt-notes.md \
+                  --verify-tag
+              fi
+            done
+          fi
+
+          # Publish all slim platforms under one `platforms` release tag
+          if [ -d repacked/platforms ]; then
+            pfiles=(repacked/platforms/android-platform-*.zip repacked/platforms/index.json)
+            if [ "${#pfiles[@]}" -gt 0 ]; then
+              printf 'Android SDK Slim Platforms (`android.jar`, `framework.aidl`, `optional/`, `package.xml`)\n\nExtract `android-platform-<API>.zip` directly into `$ANDROID_HOME/platforms/android-<API>/`.\n' > plat-notes.md
+              if gh release view platforms >/dev/null 2>&1; then
+                gh release edit platforms --title "Android SDK Platforms (Slim)" --notes-file plat-notes.md
+                gh release upload platforms "${pfiles[@]}" --clobber
+              else
+                git tag -f platforms "$GITHUB_SHA"
+                git push --force origin refs/tags/platforms
+                gh release create platforms "${pfiles[@]}" \
+                  --title "Android SDK Platforms (Slim)" \
+                  --notes-file plat-notes.md \
+                  --verify-tag
+              fi
+            fi
+          fi
+
+      - name: Upload repack summaries for catalog
+        uses: actions/upload-artifact@v7
+        with:
+          name: index-repack-summaries
+          path: |
+            repacked/build-tools-summary.json
+            repacked/platforms-summary.json
+          if-no-files-found: ignore
+
+  catalog:
+    name: publish catalog/versions.json
+    needs: [ matrix, release, repack-sdk ]
+    if: ${{ always() && (github.event_name == 'push' || inputs.release) }}
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: release-catalog
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download all release index files
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: 'index-*'
+          path: indexes
+          merge-multiple: true
+
+      - name: Merge & publish master versions.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(indexes/*.json)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::warning::no release indexes produced in this run; skipping catalog update"
+            exit 0
+          fi
+          gh release download catalog -p versions.json -D existing --clobber 2>/dev/null || true
+          python3 tools/catalog_index.py \
+            --inputs-dir indexes \
+            --existing existing/versions.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --out catalog/versions.json
+          printf 'Master Android SDK catalog for %s.\n\nContains:\n- Native AOSP tools (33.0.3 .. 37.0.0)\n- Ready-to-use ARM64/ARMv7 build-tools (28.0.3 .. latest)\n- Slim SDK platforms (android-21 .. latest)\n\nDirect JSON URL:\n`https://github.com/%s/releases/download/catalog/versions.json`\n' \
+            "$GITHUB_REPOSITORY" "$GITHUB_REPOSITORY" > catalog-notes.md
+          if gh release view catalog >/dev/null 2>&1; then
+            gh release edit catalog --title "SDK Tools Catalog" --notes-file catalog-notes.md
+            gh release upload catalog catalog/versions.json --clobber
+          else
+            git tag -f catalog "$GITHUB_SHA"
+            git push --force origin refs/tags/catalog
+            gh release create catalog catalog/versions.json \
+              --title "SDK Tools Catalog" \
+              --notes-file catalog-notes.md \
+              --verify-tag
+          fi
