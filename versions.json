@@ -22,9 +22,9 @@
       "source": "upstream",
       "upstream_repo": "lzhiyong/android-sdk-tools",
       "upstream_ref": "36.0.0",
-      "ndk": "r29",
+      "ndk": "r27c",
       "api": 30,
-      "notes": "Native AOSP build with 36.0.0 CMake/patch recipe (NDK r29); auto-resolves upstream 36.0.0 AOSP tag (falls back to platform-tools-35.0.2 because android-16.0.0_r1 removed 3 files referenced by tag 36.0.0)",
+      "notes": "Native AOSP build with 36.0.0 CMake/patch recipe (NDK r27c); auto-resolves upstream 36.0.0 AOSP tag (falls back to platform-tools-35.0.2)",
       "fallback_aosp_tag": "platform-tools-35.0.2"
     },
     {

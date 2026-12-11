@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Unified build runner for multi-version android-sdk-tools native builds.
 
-Bridges CLI, AOSP tag, protobuf config.h, and directory-layout differences
-between modern (36.0.0 / 37.0.0) and legacy (33.0.3 / 34.0.3 / 35.0.2)
-lzhiyong/android-sdk-tools trees while always producing uniform outputs:
+Bridges CLI, AOSP tag, submodule checkout, protobuf config.h, expat subdir,
+aapt2 proto imports, and NDK availability flag differences between modern
+(36.0.0 / 37.0.0) and legacy (33.0.3 / 34.0.3 / 35.0.2) trees while always
+producing uniform outputs:
 
     <dist>/android-sdk-tools-static-<canonical>.zip
     <dist>/android-sdk-tools-jni-<abi>.zip
@@ -12,10 +13,12 @@ lzhiyong/android-sdk-tools trees while always producing uniform outputs:
 import argparse
 import hashlib
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -69,14 +72,14 @@ AOSP_PROBE_REPO = 'https://android.googlesource.com/platform/external/boringssl'
 FALLBACK_36_AOSP_TAG = 'platform-tools-35.0.2'
 
 
-def run_cmd(cmd, cwd=None, env=None, log_file=None):
+def run_cmd(cmd, cwd=None, env=None, log_file=None, check=True):
     cmd = [str(c) for c in cmd]
     print('+ ' + ' '.join(cmd), flush=True)
     if log_file is None:
         res = subprocess.run(cmd, cwd=cwd, env=env)
-        if res.returncode != 0:
+        if check and res.returncode != 0:
             sys.exit(res.returncode)
-        return
+        return res.returncode
 
     log_path = Path(log_file)
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -99,8 +102,9 @@ def run_cmd(cmd, cwd=None, env=None, log_file=None):
             sys.stdout.flush()
             lf.write(line)
         rc = proc.wait()
-        if rc != 0:
+        if check and rc != 0:
             sys.exit(rc)
+        return rc
 
 
 def help_text(script_path, cwd):
@@ -134,13 +138,12 @@ def aosp_tag_exists(tag):
 
 
 def detect_upstream_aosp_tag(workdir):
-    """Inspect build-tree/.github/workflows/build.yml or get_source.py for the
+    """Inspect build-tree/.github/workflows/build.yml or version header for the
     exact AOSP tag that this upstream recipe was authored against."""
     candidates = []
     wf = workdir / '.github/workflows/build.yml'
     if wf.is_file():
         text = wf.read_text(encoding='utf-8', errors='replace')
-        # Match AOSP_TAG: ${{ inputs.aosp_tag || 'android-15.0.0_r36' }} or AOSP_TAG: platform-tools-35.0.2
         for m in re.finditer(r"AOSP_TAG:\s*(?:\$\{\{[^}]*\|\|\s*'([^']+)'\s*\}\}|['\"]?([0-9A-Za-z._+-]+)['\"]?)", text):
             cand = m.group(1) or m.group(2)
             if cand and cand not in candidates:
@@ -150,7 +153,6 @@ def detect_upstream_aosp_tag(workdir):
             if cand and not cand.startswith('$') and cand not in candidates:
                 candidates.append(cand)
 
-    # Also check patches/misc/platform_tools_version.h default
     hdr = workdir / 'patches/misc/platform_tools_version.h'
     if hdr.is_file():
         m = re.search(r'#define\s+PLATFORM_TOOLS_VERSION\s+"([^"]+)"',
@@ -175,8 +177,6 @@ def resolve_effective_aosp_tag(workdir, requested_tag, version=''):
             return cand
         print('Candidate AOSP tag {} not found on AOSP boringssl, skipping'.format(cand), flush=True)
 
-    # Known working fallback for lzhiyong 36.0.0 (whose CMake files reference
-    # Android 15 / platform-tools-35.0.2 paths removed in android-16.0.0_r1)
     print('Falling back to verified AOSP tag -> {}'.format(FALLBACK_36_AOSP_TAG), flush=True)
     return FALLBACK_36_AOSP_TAG
 
@@ -195,7 +195,7 @@ def step_cache_key(args):
         for p in sorted(patches_dir.rglob('*.patch')):
             digest.update(p.relative_to(workdir).as_posix().encode('utf-8'))
             digest.update(p.read_bytes())
-    key = 'sources-v2-{}-{}-{}'.format(args.version, eff_tag, digest.hexdigest()[:16])
+    key = 'sources-v3-{}-{}-{}'.format(args.version, eff_tag, digest.hexdigest()[:16])
     print('cache-key:', key, flush=True)
     gh_out = os.environ.get('GITHUB_OUTPUT', '')
     if gh_out:
@@ -220,6 +220,72 @@ def sync_platform_tools_version(workdir, version):
         print('Updated {} -> PLATFORM_TOOLS_VERSION "{}"'.format(header, version), flush=True)
 
 
+def patch_legacy_get_source(workdir):
+    """Fix legacy 33.0.3 / 34.0.3 get_source.py where `git fetch origin tag <t>`
+    writes FETCH_HEAD without a local refs/tags/<t>, causing the subsequent
+    `git checkout tags/<t>` in `git submodule foreach` to abort on abseil-cpp."""
+    script = workdir / 'get_source.py'
+    if not script.is_file():
+        return
+    text = script.read_text(encoding='utf-8', errors='replace')
+    updated = text
+    # Handle `git checkout tags/{...}`, `git checkout tags/%s`, `git checkout tags/' + ...`
+    updated = re.sub(
+        r'git\s+checkout\s+tags/[^\s\'"]+',
+        'git checkout -f FETCH_HEAD',
+        updated,
+    )
+    updated = re.sub(
+        r'([\'"])tags/\1\s*\+\s*[A-Za-z0-9_.]+',
+        r'\1FETCH_HEAD\1',
+        updated,
+    )
+    if updated != text:
+        script.write_text(updated, encoding='utf-8')
+        print('Patched {} to checkout FETCH_HEAD in submodules'.format(script), flush=True)
+
+
+def ensure_submodules_checked_out(workdir, log_file=None):
+    """Safety net for legacy submodule trees: ensure every submodule is checked
+    out at FETCH_HEAD if a fetch populated it."""
+    if not (workdir / '.gitmodules').is_file():
+        return
+    run_cmd([
+        'git', 'submodule', 'foreach',
+        'if git rev-parse --verify -q FETCH_HEAD >/dev/null 2>&1; then git checkout -f FETCH_HEAD; fi'
+    ], cwd=workdir, log_file=log_file, check=False)
+
+
+def patch_aapt2_protos(workdir):
+    """Strip AOSP superproject path prefixes (`frameworks/base/tools/aapt2/`)
+    from all aapt2 .proto imports so protoc resolves sibling .proto files."""
+    proto_dir = workdir / 'src/base/tools/aapt2'
+    if not proto_dir.is_dir():
+        return
+    for proto in sorted(proto_dir.glob('*.proto')):
+        text = proto.read_text(encoding='utf-8', errors='replace')
+        updated = text.replace('frameworks/base/tools/aapt2/', '')
+        if updated != text:
+            proto.write_text(updated, encoding='utf-8')
+            print('Fixed proto imports in {}'.format(proto.relative_to(workdir)), flush=True)
+
+
+def patch_googletest_cmake(workdir):
+    """Ensure abseil-cpp uses bundled src/googletest instead of /usr/src/googletest."""
+    cm = workdir / 'src/abseil-cpp/CMakeLists.txt'
+    if cm.is_file():
+        text = cm.read_text(encoding='utf-8', errors='replace')
+        if '/usr/src/googletest' in text:
+            cm.write_text(text.replace('/usr/src/googletest', '${CMAKE_SOURCE_DIR}/src/googletest'), encoding='utf-8')
+            print('Fixed /usr/src/googletest in src/abseil-cpp/CMakeLists.txt', flush=True)
+    dest = workdir / 'src/boringssl/src/third_party/googletest'
+    if dest.parent.exists() and not dest.exists() and (workdir / 'src/googletest').is_dir():
+        try:
+            dest.symlink_to(workdir / 'src/googletest')
+        except OSError:
+            pass
+
+
 def patch_protobuf_cmake_android_include(workdir):
     """Apply lzhiyong Issue #36 fix to src/protobuf/CMakeLists.txt so both host
     protoc and target libprotobuf can locate android/config.h."""
@@ -232,7 +298,6 @@ def patch_protobuf_cmake_android_include(workdir):
         text = candidate.read_text(encoding='utf-8', errors='replace')
         if '${protobuf_SOURCE_DIR}/android' in text:
             continue
-        # Insert ${protobuf_SOURCE_DIR}/android right after ${protobuf_SOURCE_DIR}/src
         updated, count = re.subn(
             r'(\$\{protobuf_SOURCE_DIR\}/src)',
             r'\1\n  ${protobuf_SOURCE_DIR}/android',
@@ -241,7 +306,83 @@ def patch_protobuf_cmake_android_include(workdir):
         )
         if count:
             candidate.write_text(updated, encoding='utf-8')
-            print('Patched {} to include ${{protobuf_SOURCE_DIR}}/android (Issue #36 fix)'.format(candidate), flush=True)
+            print('Patched {} to include ${{protobuf_SOURCE_DIR}}/android'.format(candidate), flush=True)
+
+
+def patch_expat_subdir(workdir):
+    """AOSP moved expat's CMakeLists.txt from src/expat/ into src/expat/expat/.
+    Adapt legacy CMakeLists.txt automatically if needed."""
+    cm = workdir / 'CMakeLists.txt'
+    if not cm.is_file():
+        return
+    if (workdir / 'src/expat/expat/CMakeLists.txt').is_file() and not (workdir / 'src/expat/CMakeLists.txt').is_file():
+        text = cm.read_text(encoding='utf-8', errors='replace')
+        updated, count = re.subn(
+            r'add_subdirectory\(\s*src/expat(\s+EXCLUDE_FROM_ALL)?\s*\)',
+            lambda m: 'add_subdirectory(src/expat/expat{})'.format(m.group(1) or ''),
+            text,
+        )
+        if count and updated != text:
+            cm.write_text(updated, encoding='utf-8')
+            print('Patched CMakeLists.txt: src/expat -> src/expat/expat', flush=True)
+
+    # Also update include paths if expat headers moved from src/expat/lib -> src/expat/expat/lib
+    if (workdir / 'src/expat/expat/lib').is_dir() and not (workdir / 'src/expat/lib').is_dir():
+        for cmake_file in sorted(workdir.rglob('*.cmake')):
+            text = cmake_file.read_text(encoding='utf-8', errors='replace')
+            updated = text.replace('/expat/lib', '/expat/expat/lib')
+            if updated != text:
+                cmake_file.write_text(updated, encoding='utf-8')
+                print('Patched expat include path in {}'.format(cmake_file.relative_to(workdir)), flush=True)
+
+
+def patch_cmake_compat_flags(workdir):
+    """Ensure legacy CMakeLists.txt defines:
+      - __ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__ + -Wno-unguarded-availability
+        (fixes Android 36 ACgroupController_getMaxActivationDepth on API 30)
+      - FMT_USE_CONSTEVAL=0
+        (fixes fmtlib consteval rejection on newer Clang toolchains)
+    """
+    cm = workdir / 'CMakeLists.txt'
+    if not cm.is_file():
+        return
+    text = cm.read_text(encoding='utf-8', errors='replace')
+    marker = '# [sdk-matrix-compat-flags]'
+    if marker in text:
+        return
+
+    snippet = (
+        '\n' + marker + '\n'
+        'add_compile_definitions(__ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__ FMT_USE_CONSTEVAL=0)\n'
+        'add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unguarded-availability>)\n'
+    )
+    updated, count = re.subn(
+        r'(project\s*\([^\n]*\))',
+        lambda m: m.group(1) + snippet,
+        text,
+        count=1,
+    )
+    if count:
+        cm.write_text(updated, encoding='utf-8')
+        print('Injected Android availability & fmtlib compat flags into {}'.format(cm), flush=True)
+
+
+def apply_all_tree_fixups(workdir):
+    patch_aapt2_protos(workdir)
+    patch_googletest_cmake(workdir)
+    patch_protobuf_cmake_android_include(workdir)
+    patch_expat_subdir(workdir)
+    patch_cmake_compat_flags(workdir)
+
+
+def cleanup_corrupt_tarballs(workdir):
+    """Remove any partially downloaded or HTML-error .tar.gz files left by legacy get_source.py."""
+    for p in list(workdir.glob('*.tar.gz')) + list(workdir.glob('*.tgz')):
+        try:
+            p.unlink()
+            print('Removed stale tarball {}'.format(p.name), flush=True)
+        except OSError:
+            pass
 
 
 def step_fetch(args):
@@ -254,6 +395,7 @@ def step_fetch(args):
 
     if args.version:
         sync_platform_tools_version(workdir, args.version)
+    patch_legacy_get_source(workdir)
 
     htext = help_text(script, workdir)
     cmd = [sys.executable, 'get_source.py']
@@ -264,8 +406,21 @@ def step_fetch(args):
     if args.version and has_flag(htext, '--build-number'):
         cmd += ['--build-number', args.version]
 
-    run_cmd(cmd, cwd=workdir, log_file=args.log_file)
-    patch_protobuf_cmake_android_include(workdir)
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        rc = run_cmd(cmd, cwd=workdir, log_file=args.log_file, check=False)
+        if rc == 0:
+            break
+        if attempt == max_attempts:
+            sys.exit(rc)
+        wait = 10 * attempt + random.randint(1, 8)
+        print('get_source.py failed (attempt {}/{}), cleaning tarballs and retrying in {}s...'.format(
+            attempt, max_attempts, wait), flush=True)
+        cleanup_corrupt_tarballs(workdir)
+        time.sleep(wait)
+
+    ensure_submodules_checked_out(workdir, log_file=args.log_file)
+    apply_all_tree_fixups(workdir)
 
 
 def find_protoc_binary(directory):
@@ -405,7 +560,8 @@ def step_build(args):
     if not canonical:
         sys.exit('unsupported ABI: {}'.format(abi))
 
-    patch_protobuf_cmake_android_include(workdir)
+    # Re-apply tree fixups in case sources came from cache
+    apply_all_tree_fixups(workdir)
 
     build_script = workdir / 'build.py'
     htext = help_text(build_script, workdir)
