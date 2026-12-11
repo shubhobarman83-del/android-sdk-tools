@@ -50,7 +50,7 @@ def main():
                         bt_by_ver[item['version']] = item
                 for item in old.get('platforms', []):
                     if item.get('api') is not None:
-                        plat_by_api[int(item['api'])] = item
+                        plat_by_api[str(item['api'])] = item
             except (json.JSONDecodeError, OSError):
                 pass
 
@@ -70,7 +70,7 @@ def main():
             elif kind == 'platforms' and 'platforms' in data:
                 for item in data['platforms']:
                     if item.get('api') is not None:
-                        plat_by_api[int(item['api'])] = item
+                        plat_by_api[str(item['api'])] = item
             elif data.get('version') and 'files' in data and kind in ('', 'native-tools'):
                 ver = data['version']
                 native_by_ver[ver] = {
@@ -86,7 +86,7 @@ def main():
 
     releases = [native_by_ver[v] for v in sorted(native_by_ver, key=version_sort_key, reverse=True)]
     build_tools = [bt_by_ver[v] for v in sorted(bt_by_ver, key=version_sort_key, reverse=True)]
-    platforms = [plat_by_api[a] for a in sorted(plat_by_api, reverse=True)]
+    platforms = [plat_by_api[a] for a in sorted(plat_by_api, key=version_sort_key, reverse=True)]
 
     catalog = {
         'schema': 2,

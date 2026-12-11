@@ -95,7 +95,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ninja-build bison flex patch file cmake
+          sudo apt-get install -y --no-install-recommends ninja-build bison flex patch file cmake zlib1g-dev
 
       - name: Setup Go
         uses: actions/setup-go@v7
@@ -136,7 +136,7 @@ jobs:
             host-tools
           key: ${{ steps.cache-key.outputs.key }}
 
-      - name: Fetch AOSP sources (${{ matrix.aosp_tag }})
+      - name: Fetch AOSP sources (${{ steps.cache-key.outputs.effective_tag }})
         if: steps.source-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
@@ -145,7 +145,7 @@ jobs:
             --step fetch \
             --workdir "${{ matrix.workdir }}" \
             --version "${{ matrix.version }}" \
-            --aosp-tag "${{ matrix.aosp_tag }}" \
+            --aosp-tag "${{ steps.cache-key.outputs.effective_tag }}" \
             --log-file build.log
 
       - name: Build host protoc
@@ -157,7 +157,7 @@ jobs:
             --step protoc \
             --workdir "${{ matrix.workdir }}" \
             --version "${{ matrix.version }}" \
-            --aosp-tag "${{ matrix.aosp_tag }}" \
+            --aosp-tag "${{ steps.cache-key.outputs.effective_tag }}" \
             --protoc-output host-tools/protoc \
             --log-file build.log
 
@@ -180,7 +180,7 @@ jobs:
             --step build \
             --workdir "${{ matrix.workdir }}" \
             --version "${{ matrix.version }}" \
-            --aosp-tag "${{ matrix.aosp_tag }}" \
+            --aosp-tag "${{ steps.cache-key.outputs.effective_tag }}" \
             --arch "${{ matrix.arch }}" \
             --ndk "${{ steps.ndk.outputs.ndk-path }}" \
             --api "${{ matrix.api }}" \

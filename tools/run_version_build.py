@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Unified build runner for multi-version android-sdk-tools native builds.
 
-Bridges CLI and directory-layout differences between modern (36.0.0 / 37.0.0)
-and legacy (33.0.3 / 34.0.3 / 35.0.2) lzhiyong/android-sdk-tools trees while
-always producing uniform outputs for GitHub Releases and Mobile Android Studio:
+Bridges CLI, AOSP tag, protobuf config.h, and directory-layout differences
+between modern (36.0.0 / 37.0.0) and legacy (33.0.3 / 34.0.3 / 35.0.2)
+lzhiyong/android-sdk-tools trees while always producing uniform outputs:
 
     <dist>/android-sdk-tools-static-<canonical>.zip
     <dist>/android-sdk-tools-jni-<abi>.zip
@@ -38,6 +38,35 @@ REQUIRED_BINARIES = [
     'platform-tools/adb',
     'platform-tools/fastboot',
 ]
+
+FALLBACK_HOST_PROTOBUF_CONFIG_H = """/* Generated host config.h for legacy AOSP external/protobuf builds */
+#pragma once
+#define HAVE_DLFCN_H 1
+#define HAVE_FCNTL_H 1
+#define HAVE_INTTYPES_H 1
+#define HAVE_LIMITS_H 1
+#define HAVE_MEMORY_H 1
+#define HAVE_PTHREAD 1
+#define HAVE_STDINT_H 1
+#define HAVE_STDLIB_H 1
+#define HAVE_STRINGS_H 1
+#define HAVE_STRING_H 1
+#define HAVE_SYS_STAT_H 1
+#define HAVE_SYS_TYPES_H 1
+#define HAVE_UNISTD_H 1
+/* #undef HAVE_ZLIB */
+#define STDC_HEADERS 1
+#define HASH_MAP_CLASS unordered_map
+#define HASH_MAP_H <unordered_map>
+#define HASH_NAMESPACE std
+#define HASH_SET_CLASS unordered_set
+#define HASH_SET_H <unordered_set>
+#define PACKAGE "protobuf"
+#define PACKAGE_NAME "Protocol Buffers"
+"""
+
+AOSP_PROBE_REPO = 'https://android.googlesource.com/platform/external/boringssl'
+FALLBACK_36_AOSP_TAG = 'platform-tools-35.0.2'
 
 
 def run_cmd(cmd, cwd=None, env=None, log_file=None):
@@ -84,8 +113,77 @@ def help_text(script_path, cwd):
     return (res.stdout or '') + '\n' + (res.stderr or '')
 
 
+def has_flag(htext, flag):
+    return re.search(r'(?:^|[\s,\[|])' + re.escape(flag) + r'(?:$|[\s,\]=|])', htext) is not None
+
+
+def aosp_tag_exists(tag):
+    """Verify whether an AOSP tag actually exists on external/boringssl."""
+    if not tag or tag == 'auto':
+        return False
+    try:
+        res = subprocess.run(
+            ['git', 'ls-remote', '--tags', AOSP_PROBE_REPO, 'refs/tags/' + tag],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return res.returncode == 0 and bool(res.stdout.strip())
+    except Exception:
+        return False
+
+
+def detect_upstream_aosp_tag(workdir):
+    """Inspect build-tree/.github/workflows/build.yml or get_source.py for the
+    exact AOSP tag that this upstream recipe was authored against."""
+    candidates = []
+    wf = workdir / '.github/workflows/build.yml'
+    if wf.is_file():
+        text = wf.read_text(encoding='utf-8', errors='replace')
+        # Match AOSP_TAG: ${{ inputs.aosp_tag || 'android-15.0.0_r36' }} or AOSP_TAG: platform-tools-35.0.2
+        for m in re.finditer(r"AOSP_TAG:\s*(?:\$\{\{[^}]*\|\|\s*'([^']+)'\s*\}\}|['\"]?([0-9A-Za-z._+-]+)['\"]?)", text):
+            cand = m.group(1) or m.group(2)
+            if cand and cand not in candidates:
+                candidates.append(cand)
+        for m in re.finditer(r'get_source\.py[^\n]*--tags[=\s]+([0-9A-Za-z._+-]+)', text):
+            cand = m.group(1)
+            if cand and not cand.startswith('$') and cand not in candidates:
+                candidates.append(cand)
+
+    # Also check patches/misc/platform_tools_version.h default
+    hdr = workdir / 'patches/misc/platform_tools_version.h'
+    if hdr.is_file():
+        m = re.search(r'#define\s+PLATFORM_TOOLS_VERSION\s+"([^"]+)"',
+                      hdr.read_text(encoding='utf-8', errors='replace'))
+        if m:
+            cand = 'platform-tools-' + m.group(1)
+            if cand not in candidates:
+                candidates.append(cand)
+
+    return candidates
+
+
+def resolve_effective_aosp_tag(workdir, requested_tag, version=''):
+    if requested_tag and requested_tag.lower() != 'auto':
+        return requested_tag
+
+    candidates = detect_upstream_aosp_tag(workdir)
+    print('Auto-detecting AOSP tag for {} (candidates: {})'.format(version or workdir.name, candidates), flush=True)
+    for cand in candidates:
+        if aosp_tag_exists(cand):
+            print('Resolved AOSP tag -> {} (verified on AOSP)'.format(cand), flush=True)
+            return cand
+        print('Candidate AOSP tag {} not found on AOSP boringssl, skipping'.format(cand), flush=True)
+
+    # Known working fallback for lzhiyong 36.0.0 (whose CMake files reference
+    # Android 15 / platform-tools-35.0.2 paths removed in android-16.0.0_r1)
+    print('Falling back to verified AOSP tag -> {}'.format(FALLBACK_36_AOSP_TAG), flush=True)
+    return FALLBACK_36_AOSP_TAG
+
+
 def step_cache_key(args):
     workdir = Path(args.workdir).resolve()
+    eff_tag = resolve_effective_aosp_tag(workdir, args.aosp_tag, args.version)
     digest = hashlib.sha256()
     for rel in ('repository.json', 'get_source.py', 'build.py', 'CMakeLists.txt'):
         p = workdir / rel
@@ -97,12 +195,13 @@ def step_cache_key(args):
         for p in sorted(patches_dir.rglob('*.patch')):
             digest.update(p.relative_to(workdir).as_posix().encode('utf-8'))
             digest.update(p.read_bytes())
-    key = 'sources-{}-{}-{}'.format(args.version, args.aosp_tag, digest.hexdigest()[:16])
+    key = 'sources-v2-{}-{}-{}'.format(args.version, eff_tag, digest.hexdigest()[:16])
     print('cache-key:', key, flush=True)
     gh_out = os.environ.get('GITHUB_OUTPUT', '')
     if gh_out:
         with open(gh_out, 'a', encoding='utf-8') as out:
             out.write('key=' + key + '\n')
+            out.write('effective_tag=' + eff_tag + '\n')
 
 
 def sync_platform_tools_version(workdir, version):
@@ -121,25 +220,52 @@ def sync_platform_tools_version(workdir, version):
         print('Updated {} -> PLATFORM_TOOLS_VERSION "{}"'.format(header, version), flush=True)
 
 
+def patch_protobuf_cmake_android_include(workdir):
+    """Apply lzhiyong Issue #36 fix to src/protobuf/CMakeLists.txt so both host
+    protoc and target libprotobuf can locate android/config.h."""
+    proto_root = workdir / 'src/protobuf'
+    if not (proto_root / 'android/config.h').is_file():
+        return
+    for candidate in (proto_root / 'CMakeLists.txt', proto_root / 'cmake/CMakeLists.txt'):
+        if not candidate.is_file():
+            continue
+        text = candidate.read_text(encoding='utf-8', errors='replace')
+        if '${protobuf_SOURCE_DIR}/android' in text:
+            continue
+        # Insert ${protobuf_SOURCE_DIR}/android right after ${protobuf_SOURCE_DIR}/src
+        updated, count = re.subn(
+            r'(\$\{protobuf_SOURCE_DIR\}/src)',
+            r'\1\n  ${protobuf_SOURCE_DIR}/android',
+            text,
+            count=1,
+        )
+        if count:
+            candidate.write_text(updated, encoding='utf-8')
+            print('Patched {} to include ${{protobuf_SOURCE_DIR}}/android (Issue #36 fix)'.format(candidate), flush=True)
+
+
 def step_fetch(args):
     workdir = Path(args.workdir).resolve()
     script = workdir / 'get_source.py'
     if not script.is_file():
         sys.exit('missing get_source.py in {}'.format(workdir))
 
+    eff_tag = resolve_effective_aosp_tag(workdir, args.aosp_tag, args.version)
+
     if args.version:
         sync_platform_tools_version(workdir, args.version)
 
     htext = help_text(script, workdir)
     cmd = [sys.executable, 'get_source.py']
-    if '--tags' in htext:
-        cmd += ['--tags', args.aosp_tag]
-    elif '--tag' in htext:
-        cmd += ['--tag', args.aosp_tag]
-    if args.version and '--build-number' in htext:
+    if has_flag(htext, '--tags'):
+        cmd += ['--tags', eff_tag]
+    elif has_flag(htext, '--tag'):
+        cmd += ['--tag', eff_tag]
+    if args.version and has_flag(htext, '--build-number'):
         cmd += ['--build-number', args.version]
 
     run_cmd(cmd, cwd=workdir, log_file=args.log_file)
+    patch_protobuf_cmake_android_include(workdir)
 
 
 def find_protoc_binary(directory):
@@ -155,6 +281,26 @@ def find_protoc_binary(directory):
     return None
 
 
+def ensure_host_protobuf_config_h(proto_root, host_build):
+    """Populate host_build/config.h with HAVE_ZLIB disabled so host protoc
+    builds cleanly even when -Dprotobuf_WITH_ZLIB=OFF is passed."""
+    target = host_build / 'config.h'
+    android_cfg = proto_root / 'android/config.h'
+    if android_cfg.is_file():
+        text = android_cfg.read_text(encoding='utf-8', errors='replace')
+        text = re.sub(
+            r'^\s*#\s*define\s+HAVE_ZLIB\b.*$',
+            '/* #undef HAVE_ZLIB */',
+            text,
+            flags=re.M,
+        )
+        target.write_text(text, encoding='utf-8')
+        print('Generated {} from {} (HAVE_ZLIB disabled)'.format(target, android_cfg), flush=True)
+    else:
+        target.write_text(FALLBACK_HOST_PROTOBUF_CONFIG_H, encoding='utf-8')
+        print('Generated fallback host {}'.format(target), flush=True)
+
+
 def step_protoc(args):
     workdir = Path(args.workdir).resolve()
     protoc_out = Path(args.protoc_output).resolve()
@@ -162,11 +308,13 @@ def step_protoc(args):
         print('Using existing host protoc: {}'.format(protoc_out), flush=True)
         return
 
+    patch_protobuf_cmake_android_include(workdir)
+
     build_script = workdir / 'build.py'
     htext = help_text(build_script, workdir) if build_script.is_file() else ''
     protoc_out.parent.mkdir(parents=True, exist_ok=True)
 
-    if '--protoc-only' in htext:
+    if has_flag(htext, '--protoc-only'):
         cmd = [sys.executable, 'build.py', '--protoc-only', '--protoc-output', str(protoc_out)]
         run_cmd(cmd, cwd=workdir, log_file=args.log_file)
         return
@@ -195,6 +343,9 @@ def step_protoc(args):
         '-Dprotobuf_WITH_ZLIB=OFF',
         '-Dprotobuf_BUILD_SHARED_LIBS=OFF',
     ], cwd=workdir, env=env, log_file=args.log_file)
+
+    ensure_host_protobuf_config_h(proto_root, host_build)
+
     run_cmd(['cmake', '--build', str(host_build), '--target', 'protoc', '-j', jobs],
             cwd=workdir, env=env, log_file=args.log_file)
 
@@ -254,6 +405,8 @@ def step_build(args):
     if not canonical:
         sys.exit('unsupported ABI: {}'.format(abi))
 
+    patch_protobuf_cmake_android_include(workdir)
+
     build_script = workdir / 'build.py'
     htext = help_text(build_script, workdir)
 
@@ -261,11 +414,12 @@ def step_build(args):
     env['ANDROID_NDK_HOME'] = str(ndk)
     env['ANDROID_NDK_ROOT'] = str(ndk)
     env['CMAKE_POLICY_VERSION_MINIMUM'] = '3.5'
+    env['PATH'] = str(protoc.parent) + os.pathsep + env.get('PATH', '')
     if abi == 'armeabi-v7a':
         env['CARGO_PROFILE_RELEASE_CODEGEN_UNITS'] = '1'
 
     jobs = str(os.cpu_count() or 2)
-    if '--toolchain' in htext:
+    if has_flag(htext, '--toolchain'):
         cmd = [
             sys.executable, 'build.py',
             '--toolchain=ndk',
@@ -274,26 +428,28 @@ def step_build(args):
             '--protoc={}'.format(protoc),
             '--output-dir={}'.format(dist_dir),
         ]
-        if '--api' in htext and args.api:
+        if has_flag(htext, '--api') and args.api:
             cmd.append('--api={}'.format(args.api))
     else:
         rel_build_dir = 'build/ndk-static-{}'.format(canonical)
         cmd = [sys.executable, 'build.py', '--ndk', str(ndk)]
-        if '--abi' in htext:
+        if has_flag(htext, '--abi'):
             cmd += ['--abi', abi]
-        elif '--arch' in htext:
+        elif has_flag(htext, '--arch'):
             cmd += ['--arch', canonical]
-        if '--api' in htext and args.api:
+        if has_flag(htext, '--api') and args.api:
             cmd += ['--api', str(args.api)]
-        if '--protoc' in htext:
+        if has_flag(htext, '--protoc-path'):
+            cmd += ['--protoc-path', str(protoc)]
+        elif has_flag(htext, '--protoc'):
             cmd += ['--protoc', str(protoc)]
-        if '--build' in htext:
+        if has_flag(htext, '--build'):
             cmd += ['--build', rel_build_dir]
-        if '--jobs' in htext:
+        if has_flag(htext, '--jobs'):
             cmd += ['--jobs', jobs]
-        elif '--job' in htext:
+        elif has_flag(htext, '--job'):
             cmd += ['--job', jobs]
-        if '--target' in htext:
+        if has_flag(htext, '--target'):
             cmd += ['--target', 'all']
 
     run_cmd(cmd, cwd=workdir, env=env, log_file=args.log_file)
@@ -317,11 +473,15 @@ def step_build(args):
         print('Packaging standard static archive -> {}'.format(std_zip), flush=True)
         package_bin_dir(bin_dir, std_zip)
 
+    eff_tag = args.aosp_tag
+    if eff_tag == 'auto':
+        eff_tag = resolve_effective_aosp_tag(workdir, eff_tag, args.version)
+
     pkg_script = ROOT / 'tools/package_jni.py'
     run_cmd([
         sys.executable, str(pkg_script),
         '--arch', abi,
-        '--tag', args.aosp_tag,
+        '--tag', eff_tag,
         '--version', args.version,
         '--bin-dir', str(bin_dir),
         '--out-dir', str(dist_dir),

@@ -227,26 +227,27 @@ def parse_google_repository(xml_source):
                 'checksum': linux_arch['checksum'],
             }
 
-        # Stable SDK platforms (platforms;android-21 .. platforms;android-36+)
+        # Stable SDK platforms (platforms;android-7 .. platforms;android-36.1 / 37.1)
         elif pkg_path.startswith('platforms;android-'):
             if codename:
                 continue
-            m = re.fullmatch(r'platforms;android-(\d+)', pkg_path)
+            m = re.fullmatch(r'platforms;android-(\d+(?:\.\d+)?)', pkg_path)
             if not m:
                 continue
-            api = int(m.group(1))
+            api_id = m.group(1)
+            api_major = int(api_id.split('.', 1)[0])
             chosen = next((a for a in archives if a['host_os'] in ('', 'linux')), None)
             if chosen is None and archives:
                 chosen = archives[0]
             if chosen is None:
                 continue
-            # Prefer highest revision if duplicate entries exist
-            prev = platforms.get(api)
+            prev = platforms.get(api_id)
             if prev is None or int(rev_parts['major'] or 0) >= int(prev['revision']['major'] or 0):
-                platforms[api] = {
-                    'api': api,
+                platforms[api_id] = {
+                    'api': api_id,
+                    'api_major': api_major,
                     'path': pkg_path,
-                    'display_name': display_name or 'Android SDK Platform {}'.format(api),
+                    'display_name': display_name or 'Android SDK Platform {}'.format(api_id),
                     'revision': rev_parts,
                     'url': chosen['url'],
                     'checksum': chosen['checksum'],
@@ -312,11 +313,12 @@ def select_platform_apis(all_platforms, spec, min_api=21):
     spec = (spec or '21-latest').strip()
     if spec.lower() in ('none', 'skip', 'false', ''):
         return []
-    available = sorted(all_platforms.keys())
+    available = sorted(all_platforms.keys(), key=version_tuple)
     if not available:
         return []
+    max_major = max(all_platforms[a]['api_major'] for a in available)
     if spec.lower() in ('all', 'latest-all'):
-        return [a for a in available if a >= min_api]
+        return [a for a in available if all_platforms[a]['api_major'] >= min_api]
 
     selected = set()
     for token in spec.split(','):
@@ -326,15 +328,22 @@ def select_platform_apis(all_platforms, spec, min_api=21):
         m_range = re.fullmatch(r'(\d+)-(\d+|latest)', tok)
         if m_range:
             lo = int(m_range.group(1))
-            hi = available[-1] if m_range.group(2) == 'latest' else int(m_range.group(2))
+            hi = max_major if m_range.group(2) == 'latest' else int(m_range.group(2))
             for a in available:
-                if lo <= a <= hi:
+                if lo <= all_platforms[a]['api_major'] <= hi:
                     selected.add(a)
-        elif tok.isdigit() and int(tok) in all_platforms:
-            selected.add(int(tok))
+        elif tok in all_platforms:
+            selected.add(tok)
+        elif tok.isdigit():
+            maj = int(tok)
+            matches = [a for a in available if all_platforms[a]['api_major'] == maj]
+            if matches:
+                selected.update(matches)
+            else:
+                print('::warning::platform API {!r} not found in Google repository XML'.format(tok), flush=True)
         else:
             print('::warning::platform API {!r} not found in Google repository XML'.format(tok), flush=True)
-    return sorted(selected)
+    return sorted(selected, key=version_tuple)
 
 
 def discover_native_zips(native_root):
@@ -436,7 +445,7 @@ def should_skip_bt_entry(rel):
     return False
 
 
-def repack_one_build_tools(meta, native_map, arches, out_dir, cache_dir):
+def repack_one_build_tools(meta, native_map, arches, out_dir, cache_dir, keep_cache=False):
     ver = meta['version']
     raw_zip = cache_dir / 'google-build-tools-{}.zip'.format(ver)
     if not raw_zip.is_file():
@@ -534,10 +543,12 @@ def repack_one_build_tools(meta, native_map, arches, out_dir, cache_dir):
             print('Repacked {} ({:.2f} MB, native={})'.format(
                 out_name, out_zip.stat().st_size / (1024 * 1024), native_ver), flush=True)
 
+    if not keep_cache and raw_zip.is_file():
+        raw_zip.unlink()
     return produced
 
 
-def repack_one_platform(meta, out_dir, cache_dir):
+def repack_one_platform(meta, out_dir, cache_dir, keep_cache=False):
     api = meta['api']
     raw_zip = cache_dir / 'google-platform-android-{}.zip'.format(api)
     if not raw_zip.is_file():
@@ -593,6 +604,8 @@ def repack_one_platform(meta, out_dir, cache_dir):
         info.external_attr = 0o100644 << 16
         dst_zf.writestr(info, (json.dumps(manifest, indent=2) + '\n').encode('utf-8'))
 
+    if not keep_cache and raw_zip.is_file():
+        raw_zip.unlink()
     print('Repacked {} ({:.2f} MB)'.format(out_name, out_zip.stat().st_size / (1024 * 1024)), flush=True)
     return {
         'api': api,
@@ -619,6 +632,7 @@ def main():
     parser.add_argument('--repo', required=True, help='GitHub owner/repository for download URLs')
     parser.add_argument('--out-dir', default='repacked', help='output directory')
     parser.add_argument('--cache-dir', default='.repack-cache', help='temporary download cache')
+    parser.add_argument('--keep-cache', action='store_true', help='retain raw Google zips after repacking')
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir).resolve()
@@ -642,7 +656,7 @@ def main():
     # 1. Repack build-tools
     bt_summary = []
     for ver in bt_versions:
-        items = repack_one_build_tools(all_bt[ver], native_map, arches, out_dir, cache_dir)
+        items = repack_one_build_tools(all_bt[ver], native_map, arches, out_dir, cache_dir, keep_cache=args.keep_cache)
         if not items:
             continue
         release_tag = 'build-tools-{}'.format(ver)
@@ -684,7 +698,7 @@ def main():
     # 2. Repack slim platforms
     plat_summary = []
     for api in plat_apis:
-        info = repack_one_platform(all_plat[api], out_dir, cache_dir)
+        info = repack_one_platform(all_plat[api], out_dir, cache_dir, keep_cache=args.keep_cache)
         plat_summary.append({
             'api': info['api'],
             'path': info['path'],
@@ -702,7 +716,7 @@ def main():
             'kind': 'platforms',
             'release_tag': 'platforms',
             'repository': args.repo,
-            'platforms': sorted(plat_summary, key=lambda x: x['api'], reverse=True),
+            'platforms': sorted(plat_summary, key=lambda x: version_tuple(x['api']), reverse=True),
         }
         (out_dir / 'platforms' / 'index.json').write_text(
             json.dumps(plat_idx, indent=2) + '\n', encoding='utf-8'
