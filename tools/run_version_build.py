@@ -271,19 +271,51 @@ def patch_aapt2_protos(workdir):
 
 
 def patch_googletest_cmake(workdir):
-    """Ensure abseil-cpp uses bundled src/googletest instead of /usr/src/googletest."""
+    """Ensure abseil-cpp and boringssl resolve bundled src/googletest properly.
+
+    Older BoringSSL (33.0.3 / 34.0.3) expects third_party/googletest/src/gtest-all.cc
+    (which lives at src/googletest/googletest/src/gtest-all.cc), while newer BoringSSL
+    (35.0.2+) expects third_party/googletest/googletest/src/gtest-all.cc.
+    """
     cm = workdir / 'src/abseil-cpp/CMakeLists.txt'
     if cm.is_file():
         text = cm.read_text(encoding='utf-8', errors='replace')
         if '/usr/src/googletest' in text:
-            cm.write_text(text.replace('/usr/src/googletest', '${CMAKE_SOURCE_DIR}/src/googletest'), encoding='utf-8')
+            cm.write_text(
+                text.replace('/usr/src/googletest', '${CMAKE_SOURCE_DIR}/src/googletest'),
+                encoding='utf-8',
+            )
             print('Fixed /usr/src/googletest in src/abseil-cpp/CMakeLists.txt', flush=True)
+
+    bssl_cm = workdir / 'src/boringssl/src/CMakeLists.txt'
     dest = workdir / 'src/boringssl/src/third_party/googletest'
-    if dest.parent.exists() and not dest.exists() and (workdir / 'src/googletest').is_dir():
-        try:
-            dest.symlink_to(workdir / 'src/googletest')
-        except OSError:
-            pass
+    gtest_root = workdir / 'src/googletest'
+    gtest_inner = gtest_root / 'googletest'
+    if not (bssl_cm.is_file() and dest.parent.is_dir() and gtest_root.is_dir()):
+        return
+
+    bssl_text = bssl_cm.read_text(encoding='utf-8', errors='replace')
+    if 'third_party/googletest/googletest/src/gtest-all.cc' in bssl_text:
+        expected_rel = 'googletest/src/gtest-all.cc'
+        target = gtest_root
+    elif 'third_party/googletest/src/gtest-all.cc' in bssl_text:
+        expected_rel = 'src/gtest-all.cc'
+        target = gtest_inner if (gtest_inner / 'src/gtest-all.cc').is_file() else gtest_root
+    else:
+        return
+
+    if (dest / expected_rel).is_file():
+        return
+
+    if dest.is_symlink() or dest.is_file():
+        dest.unlink()
+    elif dest.is_dir():
+        shutil.rmtree(dest)
+
+    rel_target = os.path.relpath(target, dest.parent)
+    dest.symlink_to(rel_target)
+    print('Linked {} -> {} (provides {})'.format(
+        dest.relative_to(workdir), rel_target, expected_rel), flush=True)
 
 
 def patch_protobuf_cmake_android_include(workdir):
@@ -367,12 +399,190 @@ def patch_cmake_compat_flags(workdir):
         print('Injected Android availability & fmtlib compat flags into {}'.format(cm), flush=True)
 
 
+
+ART_INSTRUCTION_SET_DEFINES = """// [sdk-matrix-art-defines]
+#ifndef ART_STACK_OVERFLOW_GAP_arm
+#define ART_STACK_OVERFLOW_GAP_arm 16384
+#endif
+#ifndef ART_STACK_OVERFLOW_GAP_arm64
+#define ART_STACK_OVERFLOW_GAP_arm64 16384
+#endif
+#ifndef ART_STACK_OVERFLOW_GAP_riscv64
+#define ART_STACK_OVERFLOW_GAP_riscv64 16384
+#endif
+#ifndef ART_STACK_OVERFLOW_GAP_x86
+#define ART_STACK_OVERFLOW_GAP_x86 16384
+#endif
+#ifndef ART_STACK_OVERFLOW_GAP_x86_64
+#define ART_STACK_OVERFLOW_GAP_x86_64 20480
+#endif
+#ifndef ART_STACK_OVERFLOW_GAP_mips
+#define ART_STACK_OVERFLOW_GAP_mips 16384
+#endif
+#ifndef ART_STACK_OVERFLOW_GAP_mips64
+#define ART_STACK_OVERFLOW_GAP_mips64 16384
+#endif
+#ifndef ART_FRAME_SIZE_LIMIT
+#define ART_FRAME_SIZE_LIMIT 10000
+#endif
+"""
+
+ART_MEM_MAP_DEFINES = """// [sdk-matrix-art-base-address]
+#ifndef ART_BASE_ADDRESS
+#define ART_BASE_ADDRESS 0x70000000
+#endif
+"""
+
+ART_DEX_FILE_OPERATOR = """// [sdk-matrix-dex-value-type-op]
+std::ostream& operator<<(std::ostream& os, EncodedArrayValueIterator::ValueType rhs) {
+  switch (rhs) {
+    case EncodedArrayValueIterator::kByte: os << "Byte"; break;
+    case EncodedArrayValueIterator::kShort: os << "Short"; break;
+    case EncodedArrayValueIterator::kChar: os << "Char"; break;
+    case EncodedArrayValueIterator::kInt: os << "Int"; break;
+    case EncodedArrayValueIterator::kLong: os << "Long"; break;
+    case EncodedArrayValueIterator::kFloat: os << "Float"; break;
+    case EncodedArrayValueIterator::kDouble: os << "Double"; break;
+    case EncodedArrayValueIterator::kMethodType: os << "MethodType"; break;
+    case EncodedArrayValueIterator::kMethodHandle: os << "MethodHandle"; break;
+    case EncodedArrayValueIterator::kString: os << "String"; break;
+    case EncodedArrayValueIterator::kType: os << "Type"; break;
+    case EncodedArrayValueIterator::kField: os << "Field"; break;
+    case EncodedArrayValueIterator::kMethod: os << "Method"; break;
+    case EncodedArrayValueIterator::kEnum: os << "Enum"; break;
+    case EncodedArrayValueIterator::kArray: os << "Array"; break;
+    case EncodedArrayValueIterator::kAnnotation: os << "Annotation"; break;
+    case EncodedArrayValueIterator::kNull: os << "Null"; break;
+    case EncodedArrayValueIterator::kBoolean: os << "Boolean"; break;
+    default: os << "EncodedArrayValueIterator::ValueType[" << static_cast<int>(rhs) << "]"; break;
+  }
+  return os;
+}
+
+"""
+
+
+def patch_art_and_openscreen_sources(workdir):
+    """Deterministically apply critical ART & openscreen fixes when upstream
+    .patch files fail or are skipped across AOSP versions (33.0.3 .. 36.0.0)."""
+    # 1. src/art/libartbase/arch/instruction_set.h
+    iset = workdir / 'src/art/libartbase/arch/instruction_set.h'
+    if iset.is_file():
+        text = iset.read_text(encoding='utf-8', errors='replace')
+        if '#define ART_STACK_OVERFLOW_GAP_arm' not in text:
+            updated, count = re.subn(
+                r'(^namespace\s+art\s*\{)',
+                lambda m: ART_INSTRUCTION_SET_DEFINES + '\n' + m.group(1),
+                text,
+                count=1,
+                flags=re.M,
+            )
+            if count:
+                iset.write_text(updated, encoding='utf-8')
+                print('Patched {} with ART_STACK_OVERFLOW_GAP_* and ART_FRAME_SIZE_LIMIT'.format(
+                    iset.relative_to(workdir)), flush=True)
+
+    # 2. src/art/libartbase/base/mem_map.cc
+    mmap = workdir / 'src/art/libartbase/base/mem_map.cc'
+    if mmap.is_file():
+        text = mmap.read_text(encoding='utf-8', errors='replace')
+        if '#define ART_BASE_ADDRESS' not in text:
+            updated, count = re.subn(
+                r'(^namespace\s+art\s*\{)',
+                lambda m: ART_MEM_MAP_DEFINES + '\n' + m.group(1),
+                text,
+                count=1,
+                flags=re.M,
+            )
+            if count:
+                mmap.write_text(updated, encoding='utf-8')
+                print('Patched {} with ART_BASE_ADDRESS'.format(
+                    mmap.relative_to(workdir)), flush=True)
+
+    # 3. src/art/libdexfile/dex/dex_file.cc
+    dex_cc = workdir / 'src/art/libdexfile/dex/dex_file.cc'
+    dex_h = workdir / 'src/art/libdexfile/dex/dex_file.h'
+    if dex_cc.is_file() and dex_h.is_file():
+        cc_text = dex_cc.read_text(encoding='utf-8', errors='replace')
+        h_text = dex_h.read_text(encoding='utf-8', errors='replace')
+        if ('EncodedArrayValueIterator::ValueType' in h_text
+                and not re.search(r'operator<<\s*\([^)]*EncodedArrayValueIterator::ValueType', cc_text)):
+            updated, count = re.subn(
+                r'(^std::ostream&\s+operator<<\s*\(\s*std::ostream&\s+os\s*,\s*const\s+DexFile&\s+dex_file\s*\))',
+                lambda m: ART_DEX_FILE_OPERATOR + m.group(1),
+                cc_text,
+                count=1,
+                flags=re.M,
+            )
+            if count:
+                dex_cc.write_text(updated, encoding='utf-8')
+                print('Patched {} with EncodedArrayValueIterator::ValueType operator<<'.format(
+                    dex_cc.relative_to(workdir)), flush=True)
+
+    # 4. src/openscreen/platform/api/task_runner.h
+    tr = workdir / 'src/openscreen/platform/api/task_runner.h'
+    if tr.is_file():
+        text = tr.read_text(encoding='utf-8', errors='replace')
+        if 'using Task = std::packaged_task<void() noexcept>;' in text:
+            updated = text.replace(
+                'using Task = std::packaged_task<void() noexcept>;',
+                'using Task = std::packaged_task<void()>;',
+            )
+            tr.write_text(updated, encoding='utf-8')
+            print('Patched {} (removed noexcept from packaged_task)'.format(
+                tr.relative_to(workdir)), flush=True)
+
+
+
+def patch_legacy_cmake_sources(workdir):
+    """Adapt legacy CMake source lists when AOSP renamed or removed files
+    (e.g. platform-tools-34.0.3 libselinux android_platform.c and art hiddenapi_flags.cc)."""
+    # 1. lib/libselinux.cmake: android_platform.c -> android_device.c (+ android_seapp.c / android.c)
+    selinux_cmake = workdir / 'lib/libselinux.cmake'
+    if selinux_cmake.is_file():
+        text = selinux_cmake.read_text(encoding='utf-8', errors='replace')
+        android_dir = workdir / 'src/selinux/libselinux/src/android'
+        if 'android_platform.c' in text and not (android_dir / 'android_platform.c').is_file() and android_dir.is_dir():
+            replacements = []
+            for cand in ('android.c', 'android_device.c', 'android_seapp.c'):
+                if (android_dir / cand).is_file() and cand not in text:
+                    replacements.append('    ${SRC}/selinux/libselinux/src/android/' + cand)
+            updated = re.sub(
+                r'^[ \t]*\$\{SRC\}/selinux/libselinux/src/android/android_platform\.c[ \t]*$',
+                '\n'.join(replacements) if replacements else '',
+                text,
+                flags=re.M,
+            )
+            if updated != text:
+                selinux_cmake.write_text(updated, encoding='utf-8')
+                print('Patched lib/libselinux.cmake: replaced missing android_platform.c with {}'.format(
+                    [Path(r.strip()).name for r in replacements]), flush=True)
+
+    # 2. build-tools/dexdump.cmake: remove hiddenapi_flags.cc when header-only in AOSP 14+
+    dexdump_cmake = workdir / 'build-tools/dexdump.cmake'
+    if dexdump_cmake.is_file():
+        text = dexdump_cmake.read_text(encoding='utf-8', errors='replace')
+        hiddenapi_cc = workdir / 'src/art/libartbase/base/hiddenapi_flags.cc'
+        if 'hiddenapi_flags.cc' in text and not hiddenapi_cc.is_file():
+            updated = re.sub(
+                r'^[ \t]*[^\n]*hiddenapi_flags\.cc[^\n]*\n?',
+                '',
+                text,
+                flags=re.M,
+            )
+            if updated != text:
+                dexdump_cmake.write_text(updated, encoding='utf-8')
+                print('Patched build-tools/dexdump.cmake: removed missing hiddenapi_flags.cc', flush=True)
+
+
 def apply_all_tree_fixups(workdir):
     patch_aapt2_protos(workdir)
     patch_googletest_cmake(workdir)
     patch_protobuf_cmake_android_include(workdir)
     patch_expat_subdir(workdir)
     patch_cmake_compat_flags(workdir)
+    patch_legacy_cmake_sources(workdir)
+    patch_art_and_openscreen_sources(workdir)
 
 
 def cleanup_corrupt_tarballs(workdir):
