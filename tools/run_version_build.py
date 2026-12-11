@@ -383,6 +383,8 @@ def patch_cmake_compat_flags(workdir):
         (fixes Android 36 ACgroupController_getMaxActivationDepth on API 30)
       - FMT_USE_CONSTEVAL=0
         (fixes fmtlib consteval rejection on newer Clang toolchains)
+      - CMAKE_FIND_LIBRARY_SUFFIXES=.a when the legacy tree links with -static
+        (fixes 34.0.3 ld.lld attempted static link of dynamic libz.so / libm.so)
     """
     cm = workdir / 'CMakeLists.txt'
     if not cm.is_file():
@@ -392,11 +394,28 @@ def patch_cmake_compat_flags(workdir):
     if marker in text:
         return
 
-    snippet = (
-        '\n' + marker + '\n'
-        'add_compile_definitions(__ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__ FMT_USE_CONSTEVAL=0)\n'
-        'add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unguarded-availability>)\n'
-    )
+    # Detect legacy static-linked trees (e.g. 34.0.3) that pass -static without
+    # restricting find_library() to static archives (.a).
+    has_legacy_static = False
+    if not (workdir / 'cmake/platform.cmake').is_file():
+        probes = [cm, workdir / 'build.py'] + sorted(workdir.glob('*/*.cmake'))
+        for probe in probes:
+            if probe.is_file():
+                ptxt = probe.read_text(encoding='utf-8', errors='replace')
+                if re.search(r'(?:^|[\s"\'])-static(?:$|[\s"\'])', ptxt):
+                    has_legacy_static = True
+                    break
+
+    lines = [
+        '',
+        marker,
+        'add_compile_definitions(__ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__ FMT_USE_CONSTEVAL=0)',
+        'add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unguarded-availability>)',
+    ]
+    if has_legacy_static:
+        lines.append('set(CMAKE_FIND_LIBRARY_SUFFIXES .a)')
+    snippet = '\n'.join(lines) + '\n'
+
     updated, count = re.subn(
         r'(project\s*\([^\n]*\))',
         lambda m: m.group(1) + snippet,
@@ -405,7 +424,8 @@ def patch_cmake_compat_flags(workdir):
     )
     if count:
         cm.write_text(updated, encoding='utf-8')
-        print('Injected Android availability & fmtlib compat flags into {}'.format(cm), flush=True)
+        extra = ' + CMAKE_FIND_LIBRARY_SUFFIXES=.a' if has_legacy_static else ''
+        print('Injected Android availability & fmtlib compat flags{} into {}'.format(extra, cm), flush=True)
 
 
 
