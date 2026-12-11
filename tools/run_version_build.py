@@ -31,6 +31,15 @@ ABI_TO_CANONICAL = {
     'x86': 'i686',
 }
 
+ANDROID_TOOLS_LAYOUT = {
+    'build-tools': ['aapt', 'aapt2', 'aidl', 'zipalign', 'dexdump', 'split-select'],
+    'platform-tools': [
+        'adb', 'fastboot', 'sqlite3', 'etc1tool', 'hprof-conv',
+        'e2fsdroid', 'sload_f2fs', 'mke2fs', 'make_f2fs', 'make_f2fs_casefold',
+    ],
+    'others': ['veridex'],
+}
+
 REQUIRED_BINARIES = [
     'build-tools/aapt',
     'build-tools/aapt2',
@@ -574,6 +583,44 @@ def patch_legacy_cmake_sources(workdir):
                 dexdump_cmake.write_text(updated, encoding='utf-8')
                 print('Patched build-tools/dexdump.cmake: removed missing hiddenapi_flags.cc', flush=True)
 
+    # 3. lib/liblog.cmake: ensure ANDROID_DEBUGGABLE=0 is defined (required by AOSP 14+ pmsg_writer.cpp)
+    liblog_cmake = workdir / 'lib/liblog.cmake'
+    if liblog_cmake.is_file():
+        text = liblog_cmake.read_text(encoding='utf-8', errors='replace')
+        if 'ANDROID_DEBUGGABLE' not in text:
+            text = text.rstrip() + '\ntarget_compile_definitions(liblog PRIVATE -DANDROID_DEBUGGABLE=0)\n'
+            liblog_cmake.write_text(text, encoding='utf-8')
+            print('Patched lib/liblog.cmake: added -DANDROID_DEBUGGABLE=0', flush=True)
+
+    # 4. Ensure build-tools, platform-tools, and others output into bin/<subdir>/
+    #    (fixes upstream 36.0.0 where CMake linked flat into bin/<tool> while
+    #    build.py expected bin/<subdir>/<tool>).
+    for subdir in ('build-tools', 'platform-tools', 'others'):
+        sub_cm = workdir / subdir / 'CMakeLists.txt'
+        if not sub_cm.is_file():
+            continue
+        text = sub_cm.read_text(encoding='utf-8', errors='replace')
+        desired_line = 'set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${{CMAKE_BINARY_DIR}}/bin/{})'.format(subdir)
+        if desired_line in text:
+            continue
+        updated = re.sub(
+            r'set\(\s*(?:CMAKE_RUNTIME_OUTPUT_DIRECTORY|EXECUTABLE_OUTPUT_PATH)\s+[^)]+\)',
+            desired_line,
+            text,
+        )
+        if desired_line not in updated:
+            updated, count = re.subn(
+                r'(project\s*\([^\n]*\))',
+                lambda m, dl=desired_line: m.group(1) + '\n' + dl,
+                updated,
+                count=1,
+            )
+            if not count:
+                updated = desired_line + '\n' + updated
+        if updated != text:
+            sub_cm.write_text(updated, encoding='utf-8')
+            print('Patched {}/CMakeLists.txt -> {}'.format(subdir, desired_line), flush=True)
+
 
 def apply_all_tree_fixups(workdir):
     patch_aapt2_protos(workdir)
@@ -722,6 +769,25 @@ def step_protoc(args):
     print('Built legacy host protoc -> {}'.format(protoc_out), flush=True)
 
 
+def normalize_flat_bin_dir(bin_dir):
+    """If CMake linked executables flat into bin/<tool> instead of
+    bin/<subdir>/<tool>, move them into the standard subdirectory layout."""
+    if not ((bin_dir / 'aapt2').is_file() and (bin_dir / 'adb').is_file()):
+        return False
+    moved = 0
+    for subdir, tools in ANDROID_TOOLS_LAYOUT.items():
+        (bin_dir / subdir).mkdir(parents=True, exist_ok=True)
+        for tool in tools:
+            flat = bin_dir / tool
+            nested = bin_dir / subdir / tool
+            if flat.is_file() and not nested.exists():
+                shutil.move(str(flat), str(nested))
+                moved += 1
+    if moved:
+        print('Normalized flat bin/ directory ({} binaries moved into subdirs): {}'.format(moved, bin_dir), flush=True)
+    return (bin_dir / 'build-tools/aapt2').is_file() and (bin_dir / 'platform-tools/adb').is_file()
+
+
 def find_bin_dir(workdir, abi, canonical):
     candidates = [
         workdir / 'build' / 'ndk-static-{}'.format(canonical) / 'bin',
@@ -733,6 +799,8 @@ def find_bin_dir(workdir, abi, canonical):
     for cand in candidates:
         if (cand / 'build-tools/aapt2').is_file() and (cand / 'platform-tools/adb').is_file():
             return cand
+        if normalize_flat_bin_dir(cand):
+            return cand
 
     build_root = workdir / 'build'
     if build_root.is_dir():
@@ -741,6 +809,9 @@ def find_bin_dir(workdir, abi, canonical):
                 bin_dir = aapt2.parent.parent
                 if (bin_dir / 'platform-tools/adb').is_file():
                     return bin_dir
+            elif aapt2.is_file() and aapt2.parent.name == 'bin':
+                if normalize_flat_bin_dir(aapt2.parent):
+                    return aapt2.parent
     return None
 
 
@@ -818,9 +889,14 @@ def step_build(args):
         if has_flag(htext, '--target'):
             cmd += ['--target', 'all']
 
-    run_cmd(cmd, cwd=workdir, env=env, log_file=args.log_file)
+    rc = run_cmd(cmd, cwd=workdir, env=env, log_file=args.log_file, check=False)
 
     bin_dir = find_bin_dir(workdir, abi, canonical)
+    if rc != 0:
+        if bin_dir is not None and all((bin_dir / rel).is_file() for rel in REQUIRED_BINARIES):
+            print('build.py exited {} after binaries were already linked; continuing with {}'.format(rc, bin_dir), flush=True)
+        else:
+            sys.exit(rc)
     if bin_dir is None:
         sys.exit('could not locate built bin/ directory under {}/build'.format(workdir))
 
