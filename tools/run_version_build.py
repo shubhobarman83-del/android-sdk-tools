@@ -413,7 +413,14 @@ def patch_cmake_compat_flags(workdir):
         'add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unguarded-availability>)',
     ]
     if has_legacy_static:
+        stub_dir = workdir / 'patches/lib'
+        stub_dir.mkdir(parents=True, exist_ok=True)
+        stub_liblog = stub_dir / 'liblog.a'
+        if not stub_liblog.is_file():
+            stub_liblog.write_bytes(b'!<arch>\n')
+            print('Created empty static stub {}'.format(stub_liblog), flush=True)
         lines.append('set(CMAKE_FIND_LIBRARY_SUFFIXES .a)')
+        lines.append('add_link_options(-L${CMAKE_SOURCE_DIR}/patches/lib)')
     snippet = '\n'.join(lines) + '\n'
 
     updated, count = re.subn(
@@ -424,7 +431,7 @@ def patch_cmake_compat_flags(workdir):
     )
     if count:
         cm.write_text(updated, encoding='utf-8')
-        extra = ' + CMAKE_FIND_LIBRARY_SUFFIXES=.a' if has_legacy_static else ''
+        extra = ' + static .a + liblog.a stub' if has_legacy_static else ''
         print('Injected Android availability & fmtlib compat flags{} into {}'.format(extra, cm), flush=True)
 
 
