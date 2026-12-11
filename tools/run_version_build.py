@@ -254,15 +254,62 @@ def patch_legacy_get_source(workdir):
         print('Patched {} to checkout FETCH_HEAD in submodules'.format(script), flush=True)
 
 
-def ensure_submodules_checked_out(workdir, log_file=None):
-    """Safety net for legacy submodule trees: ensure every submodule is checked
-    out at FETCH_HEAD if a fetch populated it."""
-    if not (workdir / '.gitmodules').is_file():
+def list_submodule_paths(workdir):
+    gm = workdir / '.gitmodules'
+    if not gm.is_file():
+        return []
+    paths = []
+    for line in gm.read_text(encoding='utf-8', errors='replace').splitlines():
+        m = re.match(r'^\s*path\s*=\s*(.+?)\s*$', line)
+        if m:
+            paths.append(m.group(1))
+    return paths
+
+
+def ensure_submodules_checked_out(workdir, eff_tag, log_file=None):
+    """Safety net for legacy submodule trees (33.0.3 / 34.0.3): verify EVERY
+    submodule is actually checked out at `eff_tag`, retrying individual fetches
+    if `git submodule foreach` aborted mid-way due to a transient TLS error."""
+    sub_paths = list_submodule_paths(workdir)
+    if not sub_paths:
         return
-    run_cmd([
-        'git', 'submodule', 'foreach',
-        'if git rev-parse --verify -q FETCH_HEAD >/dev/null 2>&1; then git checkout -f FETCH_HEAD; fi'
-    ], cwd=workdir, log_file=log_file, check=False)
+
+    for rel in sub_paths:
+        sub_dir = workdir / rel
+        if not sub_dir.is_dir() or not (sub_dir / '.git').exists():
+            continue
+
+        # Check whether HEAD already matches eff_tag
+        desc = subprocess.run(
+            ['git', 'describe', '--tags', '--exact-match', 'HEAD'],
+            cwd=sub_dir,
+            capture_output=True,
+            text=True,
+        )
+        if desc.returncode == 0 and desc.stdout.strip() == eff_tag:
+            continue
+
+        # Fetch the exact tag directly in this submodule with retries
+        fetched = False
+        for attempt in range(1, 4):
+            rc = run_cmd(
+                ['git', 'fetch', '--depth', '1', 'origin', 'tag', eff_tag, '--no-tags'],
+                cwd=sub_dir,
+                log_file=log_file,
+                check=False,
+            )
+            if rc == 0:
+                fetched = True
+                break
+            wait = 5 * attempt + random.randint(1, 5)
+            print('Retry fetching tag {} in {} (attempt {}/3, wait {}s)...'.format(
+                eff_tag, rel, attempt, wait), flush=True)
+            time.sleep(wait)
+
+        if fetched:
+            run_cmd(['git', 'checkout', '-f', 'FETCH_HEAD'], cwd=sub_dir, log_file=log_file, check=True)
+        else:
+            print('Warning: tag {} not available in {}, keeping current HEAD'.format(eff_tag, rel), flush=True)
 
 
 def patch_aapt2_protos(workdir):
@@ -619,6 +666,22 @@ def patch_legacy_cmake_sources(workdir):
             liblog_cmake.write_text(text, encoding='utf-8')
             print('Patched lib/liblog.cmake: added -DANDROID_DEBUGGABLE=0', flush=True)
 
+    # 3b. build-tools/aidl.cmake: add generate_cpp_analyzer.cpp when present in AOSP 14+ (fixes 34.0.3 link)
+    aidl_cmake = workdir / 'build-tools/aidl.cmake'
+    analyzer_cpp = workdir / 'src/aidl/generate_cpp_analyzer.cpp'
+    if aidl_cmake.is_file() and analyzer_cpp.is_file():
+        text = aidl_cmake.read_text(encoding='utf-8', errors='replace')
+        if 'generate_cpp_analyzer.cpp' not in text:
+            updated, count = re.subn(
+                r'([ \t]*\$\{SRC\}/aidl/generate_cpp\.cpp[^\n]*)',
+                lambda m: m.group(1) + '\n    ${SRC}/aidl/generate_cpp_analyzer.cpp',
+                text,
+                count=1,
+            )
+            if count and updated != text:
+                aidl_cmake.write_text(updated, encoding='utf-8')
+                print('Patched build-tools/aidl.cmake: added generate_cpp_analyzer.cpp', flush=True)
+
     # 4. For modern build.py trees (e.g. 36.0.0 where build.py uses --toolchain
     #    and expects bin/<subdir>/<tool>), ensure CMake outputs into bin/<subdir>/.
     #    Legacy build.py (33.0.3 / 34.0.3 / 35.0.2) expects its own layout for
@@ -762,7 +825,7 @@ def step_fetch(args):
         cleanup_corrupt_tarballs(workdir)
         time.sleep(wait)
 
-    ensure_submodules_checked_out(workdir, log_file=args.log_file)
+    ensure_submodules_checked_out(workdir, eff_tag, log_file=args.log_file)
     apply_all_tree_fixups(workdir)
 
 
