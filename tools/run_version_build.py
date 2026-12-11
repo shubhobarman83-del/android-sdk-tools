@@ -592,34 +592,92 @@ def patch_legacy_cmake_sources(workdir):
             liblog_cmake.write_text(text, encoding='utf-8')
             print('Patched lib/liblog.cmake: added -DANDROID_DEBUGGABLE=0', flush=True)
 
-    # 4. Ensure build-tools, platform-tools, and others output into bin/<subdir>/
-    #    (fixes upstream 36.0.0 where CMake linked flat into bin/<tool> while
-    #    build.py expected bin/<subdir>/<tool>).
-    for subdir in ('build-tools', 'platform-tools', 'others'):
-        sub_cm = workdir / subdir / 'CMakeLists.txt'
-        if not sub_cm.is_file():
-            continue
-        text = sub_cm.read_text(encoding='utf-8', errors='replace')
-        desired_line = 'set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${{CMAKE_BINARY_DIR}}/bin/{})'.format(subdir)
-        if desired_line in text:
-            continue
-        updated = re.sub(
-            r'set\(\s*(?:CMAKE_RUNTIME_OUTPUT_DIRECTORY|EXECUTABLE_OUTPUT_PATH)\s+[^)]+\)',
-            desired_line,
-            text,
-        )
-        if desired_line not in updated:
-            updated, count = re.subn(
-                r'(project\s*\([^\n]*\))',
-                lambda m, dl=desired_line: m.group(1) + '\n' + dl,
-                updated,
-                count=1,
+    # 4. For modern build.py trees (e.g. 36.0.0 where build.py uses --toolchain
+    #    and expects bin/<subdir>/<tool>), ensure CMake outputs into bin/<subdir>/.
+    #    Legacy build.py (33.0.3 / 34.0.3 / 35.0.2) expects its own layout for
+    #    post-build stripping, and we also strip + normalize in step_build().
+    build_py = workdir / 'build.py'
+    is_modern_build_py = (
+        build_py.is_file()
+        and '--toolchain' in build_py.read_text(encoding='utf-8', errors='replace')
+    )
+    if is_modern_build_py:
+        for subdir in ('build-tools', 'platform-tools', 'others'):
+            sub_cm = workdir / subdir / 'CMakeLists.txt'
+            if not sub_cm.is_file():
+                continue
+            text = sub_cm.read_text(encoding='utf-8', errors='replace')
+            desired_line = 'set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${{CMAKE_BINARY_DIR}}/bin/{})'.format(subdir)
+            if desired_line in text:
+                continue
+            updated = re.sub(
+                r'set\(\s*(?:CMAKE_RUNTIME_OUTPUT_DIRECTORY|EXECUTABLE_OUTPUT_PATH)\s+[^)]+\)',
+                desired_line,
+                text,
             )
-            if not count:
-                updated = desired_line + '\n' + updated
-        if updated != text:
-            sub_cm.write_text(updated, encoding='utf-8')
-            print('Patched {}/CMakeLists.txt -> {}'.format(subdir, desired_line), flush=True)
+            if desired_line not in updated:
+                updated, count = re.subn(
+                    r'(project\s*\([^\n]*\))',
+                    lambda m, dl=desired_line: m.group(1) + '\n' + dl,
+                    updated,
+                    count=1,
+                )
+                if not count:
+                    updated = desired_line + '\n' + updated
+            if updated != text:
+                sub_cm.write_text(updated, encoding='utf-8')
+                print('Patched {}/CMakeLists.txt -> {}'.format(subdir, desired_line), flush=True)
+
+
+
+def patch_androidfw_theme_entry(workdir):
+    """Fix AOSP 14 (platform-tools-34.0.3) AssetManager2.cpp where
+    AssetManager2::NewTheme() calls theme->entries_.reserve() BEFORE
+    `struct Theme::Entry { ... };` is defined, which fails under NDK r26+ libc++."""
+    cpp = workdir / 'src/base/libs/androidfw/AssetManager2.cpp'
+    if not cpp.is_file():
+        return
+    text = cpp.read_text(encoding='utf-8', errors='replace')
+    m_new_theme = re.search(r'^[ \t]*std::unique_ptr<Theme>\s+AssetManager2::NewTheme\b', text, flags=re.M)
+    m_entry = re.search(r'^[ \t]*struct\s+Theme::Entry\s*\{', text, flags=re.M)
+    if not (m_new_theme and m_entry):
+        return
+    if m_entry.start() < m_new_theme.start():
+        return  # already defined before NewTheme()
+
+    # Balanced-brace scan from opening '{' of `struct Theme::Entry {` to closing `};`
+    brace_pos = text.find('{', m_entry.start())
+    if brace_pos == -1:
+        return
+    depth = 0
+    idx = brace_pos
+    end_pos = -1
+    n = len(text)
+    while idx < n:
+        ch = text[idx]
+        if ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:
+                semi = text.find(';', idx + 1)
+                if semi != -1:
+                    end_pos = semi + 1
+                    while end_pos < n and text[end_pos] in (' ', '\t', '\r', '\n'):
+                        end_pos += 1
+                break
+        idx += 1
+
+    if end_pos == -1:
+        return
+
+    entry_block = text[m_entry.start():end_pos].strip() + '\n\n'
+    # Remove from old position (after NewTheme) first so insert_pos remains valid
+    without_entry = text[:m_entry.start()] + text[end_pos:]
+    insert_pos = m_new_theme.start()
+    updated = without_entry[:insert_pos] + entry_block + without_entry[insert_pos:]
+    cpp.write_text(updated, encoding='utf-8')
+    print('Patched src/base/libs/androidfw/AssetManager2.cpp: moved struct Theme::Entry before NewTheme()', flush=True)
 
 
 def apply_all_tree_fixups(workdir):
@@ -630,6 +688,7 @@ def apply_all_tree_fixups(workdir):
     patch_cmake_compat_flags(workdir)
     patch_legacy_cmake_sources(workdir)
     patch_art_and_openscreen_sources(workdir)
+    patch_androidfw_theme_entry(workdir)
 
 
 def cleanup_corrupt_tarballs(workdir):
@@ -905,13 +964,42 @@ def step_build(args):
     if missing:
         sys.exit('missing required binaries in {}: {}'.format(bin_dir, ', '.join(missing)))
 
+    # Strip all ELF binaries using NDK llvm-strip so legacy builds (33/34/35)
+    # never ship 70+ MB of unstripped debug symbols.
+    strip_candidates = [
+        ndk / 'toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip',
+        ndk / 'toolchains/llvm/prebuilt/linux-aarch64/bin/llvm-strip',
+    ]
+    strip_tool = next((str(p) for p in strip_candidates if p.is_file()), None) or shutil.which('llvm-strip')
+    stripped_saved = 0
+    if strip_tool:
+        for path in sorted(bin_dir.rglob('*')):
+            if not path.is_file():
+                continue
+            try:
+                with path.open('rb') as f:
+                    magic = f.read(4)
+                if magic != b'\x7fELF':
+                    continue
+                before = path.stat().st_size
+                res = subprocess.run([strip_tool, '--strip-all', str(path)], capture_output=True)
+                if res.returncode == 0:
+                    after = path.stat().st_size
+                    if after < before:
+                        stripped_saved += (before - after)
+            except OSError:
+                continue
+        if stripped_saved > 0:
+            print('Stripped ELF binaries with {} (saved {:.2f} MB)'.format(
+                strip_tool, stripped_saved / (1024 * 1024)), flush=True)
+
     for rel in REQUIRED_BINARIES:
         p = bin_dir / rel
         p.chmod(p.stat().st_mode | 0o755)
     run_cmd(['file', str(bin_dir / 'build-tools/aapt2'), str(bin_dir / 'platform-tools/adb')])
 
     std_zip = dist_dir / 'android-sdk-tools-static-{}.zip'.format(canonical)
-    if not std_zip.is_file():
+    if not std_zip.is_file() or stripped_saved > 0:
         print('Packaging standard static archive -> {}'.format(std_zip), flush=True)
         package_bin_dir(bin_dir, std_zip)
 
