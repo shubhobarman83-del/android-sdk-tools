@@ -204,7 +204,8 @@ def step_cache_key(args):
         for p in sorted(patches_dir.rglob('*.patch')):
             digest.update(p.relative_to(workdir).as_posix().encode('utf-8'))
             digest.update(p.read_bytes())
-    key = 'sources-v3-{}-{}-{}'.format(args.version, eff_tag, digest.hexdigest()[:16])
+    cache_epoch = 'sources-v4' if args.version == '33.0.3' else 'sources-v3'
+    key = '{}-{}-{}-{}'.format(cache_epoch, args.version, eff_tag, digest.hexdigest()[:16])
     print('cache-key:', key, flush=True)
     gh_out = os.environ.get('GITHUB_OUTPUT', '')
     if gh_out:
@@ -682,6 +683,23 @@ def patch_legacy_cmake_sources(workdir):
                 aidl_cmake.write_text(updated, encoding='utf-8')
                 print('Patched build-tools/aidl.cmake: added generate_cpp_analyzer.cpp', flush=True)
 
+    # 3c. platform-tools/e2fsprogs.cmake: add lib/support/devname.c to libext2_quota
+    #     when present on disk (fixes 34.0.3 mke2fs undefined symbol: get_devname).
+    e2fs_cmake = workdir / 'platform-tools/e2fsprogs.cmake'
+    devname_c = workdir / 'src/e2fsprogs/lib/support/devname.c'
+    if e2fs_cmake.is_file() and devname_c.is_file():
+        text = e2fs_cmake.read_text(encoding='utf-8', errors='replace')
+        if 'lib/support/devname.c' not in text:
+            updated, count = re.subn(
+                r'(add_library\(\s*libext2_quota\s+STATIC[^\n]*)',
+                lambda m: m.group(1) + '\n    ${SRC}/e2fsprogs/lib/support/devname.c',
+                text,
+                count=1,
+            )
+            if count and updated != text:
+                e2fs_cmake.write_text(updated, encoding='utf-8')
+                print('Patched platform-tools/e2fsprogs.cmake: added lib/support/devname.c to libext2_quota', flush=True)
+
     # 4. For modern build.py trees (e.g. 36.0.0 where build.py uses --toolchain
     #    and expects bin/<subdir>/<tool>), ensure CMake outputs into bin/<subdir>/.
     #    Legacy build.py (33.0.3 / 34.0.3 / 35.0.2) expects its own layout for
@@ -826,6 +844,13 @@ def step_fetch(args):
         time.sleep(wait)
 
     ensure_submodules_checked_out(workdir, eff_tag, log_file=args.log_file)
+    # Sanity-check sqlite3 source file before GitHub Actions saves the source cache
+    sqlite_cm = workdir / 'platform-tools/sqlite3.cmake'
+    if sqlite_cm.is_file():
+        sq_text = sqlite_cm.read_text(encoding='utf-8', errors='replace')
+        if 'src/sqlite/dist/sqlite3.c' in sq_text or '${SRC}/sqlite/dist/sqlite3.c' in sq_text:
+            if not (workdir / 'src/sqlite/dist/sqlite3.c').is_file():
+                sys.exit('Integrity check failed: src/sqlite/dist/sqlite3.c missing after fetch (refusing to poison cache)')
     apply_all_tree_fixups(workdir)
 
 
