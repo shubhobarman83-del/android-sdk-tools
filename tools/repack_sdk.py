@@ -1,19 +1,15 @@
 #!/usr/bin/env python3
-"""Repackage official Google Android SDK build-tools (17..latest), slim SDK
-platforms (android-7..latest), and pure-Java cmdline-tools for on-device
-Android compilers.
+"""Repackage official Google Android SDK build-tools (17..latest),
+platform-tools (r1..latest), slim SDK platforms (android-7..latest), and
+pure-Java cmdline-tools for on-device Android compilers.
 
 Why this exists:
   - AOSP native C++ recipes (lzhiyong/android-sdk-tools) only exist for 33.0.3+.
-  - Older Android SDK build-tools (17.0.0 .. 32.0.0), ALL SDK platforms
-    (android-7 .. android-37.2), and cmdline-tools differ mainly in their pure
-    Java artifacts (d8.jar, dx.jar, apksigner.jar, core-lambda-stubs.jar,
-    android.jar, sdkmanager, apkanalyzer, lint), while static ARM64/ARMv7
-    aapt2/aapt/aidl/zipalign/dexdump/split-select binaries are backwards-compatible.
-  - This script fetches official packages from Google's repository2-3.xml,
-    replaces x86_64 binaries inside each build-tools zip with our compiled
-    static ARM64/ARMv7 binaries, strips desktop-only bloat, generates valid
-    package.xml metadata, and produces ready-to-extract zips + index.json.
+  - Older Android SDK build-tools (17.0.0 .. 32.0.0), historical platform-tools
+    (r1 .. 37.x), ALL SDK platforms (android-7 .. android-37.2), and
+    cmdline-tools can be paired with our compiled static ARM64/ARMv7 binaries
+    (33.0.3 .. 37.0.0) while preserving Google's official Java JARs, metadata,
+    configs, and package.xml manifests.
 """
 
 import argparse
@@ -23,6 +19,7 @@ import os
 import re
 import shutil
 import sys
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
@@ -46,6 +43,54 @@ NATIVE_BUILD_TOOLS = [
     'dexdump',
     'split-select',
     'zipalign',
+]
+
+NATIVE_PLATFORM_TOOLS = [
+    'adb',
+    'fastboot',
+    'sqlite3',
+    'etc1tool',
+    'hprof-conv',
+    'mke2fs',
+    'e2fsdroid',
+    'make_f2fs',
+    'make_f2fs_casefold',
+    'sload_f2fs',
+    'dmtracedump',
+]
+
+# Historical official Google SDK Platform-Tools revisions (r01 .. 37.0.3).
+# Google's live repository2-3.xml only advertises the latest platform-tools,
+# while older revisions live at dl.google.com/android/repository/platform-tools_r<rev>-linux.zip.
+HISTORICAL_PLATFORM_TOOLS = [
+    # r01 .. r15 (single-integer revisions; Google uses r01..r09 zero-padded in filenames)
+    'r01', 'r02', 'r03', 'r04', 'r05', 'r06', 'r07', 'r08', 'r09',
+    'r10', 'r11', 'r12', 'r13', 'r14', 'r15',
+    # r16 .. r25
+    '16', '16.0.1', '16.0.2',
+    '17',
+    '18', '18.0.1',
+    '19', '19.0.1', '19.0.2',
+    '20',
+    '21',
+    '22',
+    '23', '23.0.1', '23.1.0',
+    '24', '24.0.1', '24.0.2', '24.0.3', '24.0.4',
+    '25', '25.0.1', '25.0.2', '25.0.3', '25.0.4', '25.0.5',
+    # r26 .. r32
+    '26.0.0', '26.0.1', '26.0.2',
+    '27.0.0', '27.0.1',
+    '28.0.0', '28.0.1', '28.0.2', '28.0.3',
+    '29.0.0', '29.0.1', '29.0.2', '29.0.3', '29.0.4', '29.0.5', '29.0.6',
+    '30.0.0', '30.0.1', '30.0.2', '30.0.3', '30.0.4', '30.0.5',
+    '31.0.0', '31.0.1', '31.0.2', '31.0.3',
+    '32.0.0',
+    # r33 .. r37
+    '33.0.0', '33.0.1', '33.0.2', '33.0.3',
+    '34.0.0', '34.0.1', '34.0.2', '34.0.3', '34.0.4', '34.0.5',
+    '35.0.0', '35.0.1', '35.0.2',
+    '36.0.0', '36.0.1', '36.0.2',
+    '37.0.0', '37.0.1', '37.0.2', '37.0.3',
 ]
 
 # Desktop/x86_64-only binaries and dirs stripped from Google Linux build-tools
@@ -74,6 +119,31 @@ STRIP_BT_PREFIXES = (
     'aarch64-linux-android/',
     'arm-linux-androideabi/',
     'i686-linux-android/',
+)
+
+# Desktop/x86_64-only binaries and dirs stripped from Google Linux platform-tools
+STRIP_PT_EXACT = {
+    'adb',
+    'fastboot',
+    'sqlite3',
+    'etc1tool',
+    'hprof-conv',
+    'mke2fs',
+    'e2fsdroid',
+    'make_f2fs',
+    'make_f2fs_casefold',
+    'sload_f2fs',
+    'dmtracedump',
+    'aapt',
+    'aidl',
+    'dexdump',
+    'llvm-rs-cc',
+    'dx',
+    'lib64',
+}
+STRIP_PT_PREFIXES = (
+    'lib64/',
+    'lib/',
 )
 
 # Files/dirs kept inside slim platforms/android-<api>/ zip
@@ -106,8 +176,11 @@ def strip_ns(tag):
 
 
 def version_tuple(ver):
+    s = str(ver).strip()
+    if re.match(r'^[rR]\d', s):
+        s = s[1:]
     parts = []
-    for piece in re.split(r'[.\-_]', str(ver)):
+    for piece in re.split(r'[.\-_]', s):
         if piece.isdigit():
             parts.append((0, int(piece)))
         else:
@@ -116,8 +189,23 @@ def version_tuple(ver):
 
 
 def major_of(ver):
-    m = re.match(r'^(\d+)', str(ver))
+    s = str(ver).strip()
+    if re.match(r'^[rR]\d', s):
+        s = s[1:]
+    m = re.match(r'^(\d+)', s)
     return int(m.group(1)) if m else 0
+
+
+def parse_rev_parts(ver):
+    s = str(ver).strip()
+    if re.match(r'^[rR]\d', s):
+        s = s[1:]
+    nums = [str(int(x)) for x in re.findall(r'\d+', s)]
+    return {
+        'major': nums[0] if len(nums) > 0 else '1',
+        'minor': nums[1] if len(nums) > 1 else '0',
+        'micro': nums[2] if len(nums) > 2 else '0',
+    }
 
 
 def sha256_file(path):
@@ -135,6 +223,31 @@ def download_url(url, dest):
         shutil.copyfileobj(resp, out)
 
 
+def try_download_platform_tools_zip(meta, raw_zip):
+    """Try downloading Google's official Linux platform-tools zip for metadata
+    (source.properties, NOTICE.txt, mke2fs.conf, api/). Returns True if fetched."""
+    if raw_zip.is_file() and raw_zip.stat().st_size > 0:
+        return True
+    urls = []
+    if meta.get('url'):
+        urls.append(meta['url'])
+    for alt in meta.get('alt_urls', []):
+        if alt not in urls:
+            urls.append(alt)
+
+    for url in urls:
+        try:
+            download_url(url, raw_zip)
+            if zipfile.is_zipfile(raw_zip):
+                return True
+            raw_zip.unlink(missing_ok=True)
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+            if raw_zip.exists():
+                raw_zip.unlink(missing_ok=True)
+            continue
+    return False
+
+
 def load_xml_root(xml_source):
     p = Path(xml_source)
     if p.is_file():
@@ -144,12 +257,39 @@ def load_xml_root(xml_source):
         return ET.fromstring(resp.read())
 
 
+def build_historical_platform_tools_catalog():
+    catalog = {}
+    for raw_ver in HISTORICAL_PLATFORM_TOOLS:
+        url_tag = raw_ver[1:] if raw_ver.lower().startswith('r') else raw_ver
+        primary_url = '{}platform-tools_r{}-linux.zip'.format(GOOGLE_REPO_BASE, url_tag)
+        alt_urls = []
+        # For r01..r09 also keep non-zero-padded fallback URL
+        if re.fullmatch(r'0\d', url_tag):
+            alt_urls.append('{}platform-tools_r{}-linux.zip'.format(GOOGLE_REPO_BASE, int(url_tag)))
+        # For 16..25 single integers also keep .0.0 fallback URL
+        if re.fullmatch(r'\d{2}', url_tag):
+            alt_urls.append('{}platform-tools_r{}.0.0-linux.zip'.format(GOOGLE_REPO_BASE, url_tag))
+        rev_parts = parse_rev_parts(raw_ver)
+        catalog[raw_ver] = {
+            'version': raw_ver,
+            'path': 'platform-tools',
+            'display_name': 'Android SDK Platform-Tools {}'.format(raw_ver),
+            'revision': rev_parts,
+            'url': primary_url,
+            'alt_urls': alt_urls,
+            'checksum': '',
+        }
+    return catalog
+
+
 def parse_google_repository(xml_source):
-    """Return (build_tools_map, platforms_map, cmdline_tools_map) from Google's repository2-3.xml."""
+    """Return (build_tools_map, platforms_map, cmdline_tools_map, platform_tools_map)
+    from Google's repository2-3.xml merged with historical platform-tools r01..37."""
     root = load_xml_root(xml_source)
     build_tools = {}
     platforms = {}
     cmdline_tools = {}
+    platform_tools = build_historical_platform_tools_catalog()
 
     for elem in root:
         if strip_ns(elem.tag) != 'remotePackage':
@@ -203,7 +343,7 @@ def parse_google_repository(xml_source):
                             url = GOOGLE_REPO_BASE + url
                         archives.append({'host_os': host_os, 'url': url, 'checksum': checksum})
 
-        # Stable build-tools (skip preview/rc unless explicitly selected)
+        # Stable build-tools
         if pkg_path.startswith('build-tools;'):
             ver = pkg_path.split(';', 1)[1].strip()
             if not re.fullmatch(r'\d+\.\d+\.\d+', ver):
@@ -247,7 +387,7 @@ def parse_google_repository(xml_source):
                     'checksum': chosen['checksum'],
                 }
 
-        # Pure-Java Android SDK cmdline-tools (cmdline-tools;latest, cmdline-tools;19.0, etc.)
+        # Pure-Java Android SDK cmdline-tools
         elif pkg_path.startswith('cmdline-tools;'):
             ver = pkg_path.split(';', 1)[1].strip()
             if not re.fullmatch(r'(?:latest|\d+\.\d+(?:\.\d+)?)', ver):
@@ -267,7 +407,29 @@ def parse_google_repository(xml_source):
                 'checksum': linux_arch['checksum'],
             }
 
-    return build_tools, platforms, cmdline_tools
+        # Latest official SDK platform-tools from repository2-3.xml
+        elif pkg_path == 'platform-tools' and not rev_parts.get('preview'):
+            linux_arch = next((a for a in archives if a['host_os'] == 'linux'), None)
+            if linux_arch is None:
+                continue
+            ver = '{}.{}.{}'.format(
+                rev_parts['major'] or '0',
+                rev_parts['minor'] or '0',
+                rev_parts['micro'] or '0',
+            )
+            if major_of(ver) > 0:
+                platform_tools[ver] = {
+                    'version': ver,
+                    'path': 'platform-tools',
+                    'display_name': display_name or 'Android SDK Platform-Tools {}'.format(ver),
+                    'channel': channel,
+                    'revision': rev_parts,
+                    'url': linux_arch['url'],
+                    'alt_urls': ['{}platform-tools_r{}-linux.zip'.format(GOOGLE_REPO_BASE, ver)],
+                    'checksum': linux_arch['checksum'],
+                }
+
+    return build_tools, platforms, cmdline_tools, platform_tools
 
 
 def select_build_tools_versions(all_bt, spec, min_major=17):
@@ -287,8 +449,6 @@ def select_build_tools_versions(all_bt, spec, min_major=17):
                 by_major[m] = v
         return sorted(by_major.values(), key=version_tuple, reverse=True)
 
-    # Support ranges like "17-27" or "28-latest" (latest patch per major)
-    # and "every:17-27" (every patch in range) or comma-separated exact versions/majors.
     selected = []
     seen = set()
     by_major = {}
@@ -329,6 +489,88 @@ def select_build_tools_versions(all_bt, spec, min_major=17):
                 seen.add(v)
         else:
             print('::warning::build-tools version {!r} not found in Google repository XML'.format(tok), flush=True)
+
+    return sorted(selected, key=version_tuple, reverse=True)
+
+
+def select_platform_tools_versions(all_pt, spec, min_major=1):
+    """Select platform-tools revisions (r01 .. 37.x).
+
+    Supported specs:
+      - "1-latest", "r1-37", "all", "all-major": latest revision per major (r01 .. 37.0.3)
+      - "every": every known minor/patch revision (r01 .. 37.0.3)
+      - "every:r1-37" or "every:28-37": every revision in major range
+      - "r1-r15,28-37" or exact versions "r01,16.0.2,34.0.5,37.0.3"
+      - "none": skip
+    """
+    spec = (spec or '1-latest').strip()
+    if spec.lower() in ('none', 'skip', 'false', ''):
+        return []
+
+    by_major = {}
+    for v in all_pt:
+        m = major_of(v)
+        if m not in by_major or version_tuple(v) > version_tuple(by_major[m]):
+            by_major[m] = v
+
+    if spec.lower() in ('every', 'all-every'):
+        return sorted([v for v in all_pt if major_of(v) >= min_major], key=version_tuple, reverse=True)
+
+    if spec.lower() in ('all', 'all-major'):
+        return sorted([v for m, v in by_major.items() if m >= min_major], key=version_tuple, reverse=True)
+
+    selected = []
+    seen = set()
+
+    # Normalize lookup table accepting "r1", "r01", "1", "r34.0.5", "34.0.5"
+    norm_lookup = {}
+    for v in all_pt:
+        norm_lookup[v.lower()] = v
+        stripped = v[1:] if v.lower().startswith('r') else v
+        norm_lookup[stripped.lower()] = v
+        norm_lookup['r' + stripped.lower()] = v
+        if stripped.isdigit():
+            norm_lookup[str(int(stripped))] = v
+            norm_lookup['r' + str(int(stripped))] = v
+            norm_lookup['r{:02d}'.format(int(stripped))] = v
+
+    for token in spec.split(','):
+        tok = token.strip()
+        if not tok:
+            continue
+        m_every_range = re.fullmatch(r'every:r?(\d+)-r?(\d+|latest)', tok, re.I)
+        if m_every_range:
+            lo = int(m_every_range.group(1))
+            hi = max(by_major) if m_every_range.group(2).lower() == 'latest' else int(m_every_range.group(2))
+            for v in all_pt:
+                if lo <= major_of(v) <= hi and v not in seen:
+                    selected.append(v)
+                    seen.add(v)
+            continue
+        m_range = re.fullmatch(r'r?(\d+)-r?(\d+|latest)', tok, re.I)
+        if m_range:
+            lo = int(m_range.group(1))
+            hi = max(by_major) if m_range.group(2).lower() == 'latest' else int(m_range.group(2))
+            for maj in range(lo, hi + 1):
+                if maj in by_major and by_major[maj] not in seen:
+                    selected.append(by_major[maj])
+                    seen.add(by_major[maj])
+            continue
+        low = tok.lower()
+        if low in norm_lookup:
+            v = norm_lookup[low]
+            if v not in seen:
+                selected.append(v)
+                seen.add(v)
+        elif re.fullmatch(r'r?\d+', low):
+            maj = int(low.lstrip('r'))
+            if maj in by_major and by_major[maj] not in seen:
+                selected.append(by_major[maj])
+                seen.add(by_major[maj])
+            else:
+                print('::warning::platform-tools major {!r} not found'.format(tok), flush=True)
+        else:
+            print('::warning::platform-tools version {!r} not found'.format(tok), flush=True)
 
     return sorted(selected, key=version_tuple, reverse=True)
 
@@ -468,9 +710,18 @@ def make_package_xml(pkg_path, display_name, rev):
     ).format(path=pkg_path, major=major, minor=minor, micro=micro, name=display_name)
 
 
+def make_source_properties(display_name, ver):
+    clean_ver = ver[1:] if str(ver).lower().startswith('r') else str(ver)
+    return (
+        'Pkg.UserSrc=false\n'
+        'Pkg.Desc={}\n'
+        'Pkg.Revision={}\n'
+    ).format(display_name, clean_ver)
+
+
 def strip_common_root(names, max_depth=2):
     """Detect if all non-directory zip entries share a single top-level folder
-    (e.g. android-11/ or platforms/android-7/), peeling up to max_depth layers."""
+    (e.g. android-11/ or platform-tools/ or platforms/android-7/), peeling up to max_depth layers."""
     files = [n.lstrip('/') for n in names if n.lstrip('/') and not n.endswith('/')]
     if not files:
         return ''
@@ -487,8 +738,7 @@ def strip_common_root(names, max_depth=2):
         if not can_strip or len(roots) != 1:
             break
         root_dir = next(iter(roots))
-        # Do not peel standard payload directories (lib/, bin/, data/, optional/)
-        if root_dir in ('lib', 'bin', 'data', 'optional', 'renderscript'):
+        if root_dir in ('lib', 'bin', 'data', 'optional', 'renderscript', 'api', 'systrace'):
             break
         prefix += root_dir + '/'
         files = [f.split('/', 1)[1] for f in files]
@@ -502,8 +752,23 @@ def should_skip_bt_entry(rel):
         return True
     if rel.startswith(STRIP_BT_PREFIXES):
         return True
-    # Drop any x86_64 shared libraries in Google's Linux zip while keeping all .jar files
     if rel.endswith('.so'):
+        return True
+    return False
+
+
+def should_skip_pt_entry(rel, data=None):
+    if not rel or rel.endswith('/'):
+        return True
+    if rel in STRIP_PT_EXACT:
+        return True
+    if rel.startswith(STRIP_PT_PREFIXES):
+        return True
+    if rel.endswith('.so'):
+        return True
+    # Also strip any ELF binary (x86_64/i386 desktop executables) while keeping
+    # mke2fs.conf, NOTICE.txt, source.properties, package.xml, api/*, systrace/*
+    if data is not None and data.startswith(b'\x7fELF'):
         return True
     return False
 
@@ -601,6 +866,120 @@ def repack_one_build_tools(meta, native_map, arches, out_dir, cache_dir, keep_ca
             })
             print('Repacked {} ({:.2f} MB, native={})'.format(
                 out_name, out_zip.stat().st_size / (1024 * 1024), native_ver), flush=True)
+
+    if not keep_cache and raw_zip.is_file():
+        raw_zip.unlink()
+    return produced
+
+
+def repack_one_platform_tools(meta, native_map, arches, out_dir, cache_dir, keep_cache=False):
+    ver = meta['version']
+    raw_zip = cache_dir / 'google-platform-tools-{}.zip'.format(ver)
+    upstream_ok = try_download_platform_tools_zip(meta, raw_zip)
+
+    kept_files = []
+    has_pkg_xml = False
+    has_src_props = False
+    if upstream_ok:
+        with zipfile.ZipFile(raw_zip, 'r') as src_zf:
+            prefix = strip_common_root(src_zf.namelist())
+            for zi in src_zf.infolist():
+                if zi.is_dir():
+                    continue
+                rel = zi.filename[len(prefix):] if prefix and zi.filename.startswith(prefix) else zi.filename
+                rel = rel.lstrip('/')
+                if should_skip_pt_entry(rel):
+                    continue
+                data = src_zf.read(zi.filename)
+                if should_skip_pt_entry(rel, data=data):
+                    continue
+                if rel == 'package.xml':
+                    has_pkg_xml = True
+                elif rel == 'source.properties':
+                    has_src_props = True
+                orig_mode = (zi.external_attr >> 16) & 0o777
+                kept_files.append((rel, data, orig_mode))
+
+    pt_out = out_dir / 'platform-tools'
+    pt_out.mkdir(parents=True, exist_ok=True)
+    produced = []
+
+    for abi in arches:
+        native_ver, native_zip = pick_native_zip(native_map.get(abi, {}), ver)
+        if native_zip is None:
+            print('::warning::no native zip available for ABI {}, skipping platform-tools {}'.format(abi, ver), flush=True)
+            continue
+
+        out_name = 'android-platform-tools-{}-{}.zip'.format(ver, abi)
+        out_zip = pt_out / out_name
+        injected = []
+
+        with zipfile.ZipFile(native_zip, 'r') as nat_zf, \
+             zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as dst_zf:
+            # 1. Copy metadata/non-binary files from official Google archive (if present)
+            for rel, data, orig_mode in kept_files:
+                info = zipfile.ZipInfo(rel)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = (0o100755 if (orig_mode & 0o111) else 0o100644) << 16
+                dst_zf.writestr(info, data)
+
+            # 2. Inject compiled static ARM64/ARMv7 platform-tools binaries
+            nat_names = set(nat_zf.namelist())
+            for tool in NATIVE_PLATFORM_TOOLS:
+                src_member = 'platform-tools/' + tool
+                if src_member not in nat_names:
+                    continue
+                info = zipfile.ZipInfo(tool)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o100755 << 16
+                dst_zf.writestr(info, nat_zf.read(src_member))
+                injected.append(tool)
+
+            # 3. Ensure source.properties and package.xml exist
+            if not has_src_props:
+                info = zipfile.ZipInfo('source.properties')
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o100644 << 16
+                dst_zf.writestr(info, make_source_properties(
+                    meta['display_name'], ver
+                ).encode('utf-8'))
+
+            if not has_pkg_xml:
+                info = zipfile.ZipInfo('package.xml')
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o100644 << 16
+                dst_zf.writestr(info, make_package_xml(
+                    'platform-tools', meta['display_name'], meta['revision']
+                ).encode('utf-8'))
+
+            # 4. Write manifest.json
+            manifest = {
+                'schema': 1,
+                'kind': 'platform-tools',
+                'version': ver,
+                'abi': abi,
+                'native_binaries_from': native_ver,
+                'native_tools': injected,
+                'upstream_metadata_merged': upstream_ok,
+                'upstream_url': meta['url'],
+            }
+            info = zipfile.ZipInfo('manifest.json')
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o100644 << 16
+            dst_zf.writestr(info, (json.dumps(manifest, indent=2) + '\n').encode('utf-8'))
+
+        produced.append({
+            'name': out_name,
+            'abi': abi,
+            'kind': 'platform-tools',
+            'native_binaries_from': native_ver,
+            'upstream_metadata_merged': upstream_ok,
+            'size': out_zip.stat().st_size,
+            'sha256': sha256_file(out_zip),
+            'path': str(out_zip),
+        })
+        print('Repacked {} ({:.2f} MB, native={}, upstream={})'.format(
+            out_name, out_zip.stat().st_size / (1024 * 1024), native_ver, upstream_ok), flush=True)
 
     if not keep_cache and raw_zip.is_file():
         raw_zip.unlink()
@@ -766,6 +1145,8 @@ def main():
                         help='directory containing <version>/android-sdk-tools-static-<arch>.zip')
     parser.add_argument('--build-tools', default='every',
                         help='"every", "all-major", "none", range "17-latest", "every:17-27", or comma-separated versions')
+    parser.add_argument('--platform-tools', default='1-latest',
+                        help='"1-latest" (r1..37, 1/major), "every" (all patches), "none", range "r1-37", or list')
     parser.add_argument('--platforms', default='7-latest',
                         help='"all", "none", range "7-latest", or comma-separated API levels')
     parser.add_argument('--cmdline-tools', default='none',
@@ -777,12 +1158,14 @@ def main():
     parser.add_argument('--cache-dir', default='.repack-cache', help='temporary download cache')
     parser.add_argument('--existing-platforms', default='',
                         help='optional existing platforms/index.json to merge with on partial runs')
+    parser.add_argument('--existing-platform-tools', default='',
+                        help='optional existing platform-tools/index.json to merge with on partial runs')
     parser.add_argument('--existing-cmdline', default='',
                         help='optional existing cmdline-tools/index.json to merge with on partial runs')
     parser.add_argument('--existing-catalog', default='',
                         help='optional existing catalog/versions.json used when --skip-existing is set')
     parser.add_argument('--skip-existing', action='store_true',
-                        help='skip repacking build-tools, platforms, and cmdline-tools already present in existing catalog')
+                        help='skip repacking versions already present in existing catalog')
     parser.add_argument('--keep-cache', action='store_true', help='retain raw Google zips after repacking')
     args = parser.parse_args()
 
@@ -800,6 +1183,9 @@ def main():
     existing_bt_map = {
         str(it['version']): it for it in existing_cat.get('build_tools', []) if it.get('version')
     }
+    existing_pt_map = {
+        str(it['version']): it for it in existing_cat.get('platform_tools', []) if it.get('version')
+    }
     existing_plat_map = {
         str(it['api']): it for it in existing_cat.get('platforms', []) if it.get('api') is not None
     }
@@ -807,15 +1193,16 @@ def main():
         str(it['version']): it for it in existing_cat.get('cmdline_tools', []) if it.get('version')
     }
 
-    all_bt, all_plat, all_cmd = parse_google_repository(args.repo_xml)
-    print('Google XML has {} build-tools, {} stable platforms, {} cmdline-tools'.format(
-        len(all_bt), len(all_plat), len(all_cmd)), flush=True)
+    all_bt, all_plat, all_cmd, all_pt = parse_google_repository(args.repo_xml)
+    print('Catalog pool: {} build-tools, {} platform-tools, {} stable platforms, {} cmdline-tools'.format(
+        len(all_bt), len(all_pt), len(all_plat), len(all_cmd)), flush=True)
 
     bt_versions = select_build_tools_versions(all_bt, args.build_tools)
+    pt_versions = select_platform_tools_versions(all_pt, args.platform_tools)
     plat_apis = select_platform_apis(all_plat, args.platforms)
     cmd_versions = select_cmdline_tools_versions(all_cmd, args.cmdline_tools)
-    print('Selected {} build-tools, {} platforms, {} cmdline-tools'.format(
-        len(bt_versions), len(plat_apis), len(cmd_versions)), flush=True)
+    print('Selected {} build-tools, {} platform-tools, {} platforms, {} cmdline-tools'.format(
+        len(bt_versions), len(pt_versions), len(plat_apis), len(cmd_versions)), flush=True)
 
     # 1. Repack build-tools
     bt_summary = []
@@ -869,7 +1256,66 @@ def main():
             encoding='utf-8',
         )
 
-    # 2. Repack slim platforms
+    # 2. Repack platform-tools (r1 .. 37.x) under one `platform-tools` release tag
+    pt_summary = []
+    skipped_pt = 0
+    for ver in pt_versions:
+        if args.skip_existing and ver in existing_pt_map:
+            prev_abis = {f.get('abi') for f in existing_pt_map[ver].get('files', [])}
+            if arches_set.issubset(prev_abis):
+                skipped_pt += 1
+                continue
+        items = repack_one_platform_tools(all_pt[ver], native_map, arches, out_dir, cache_dir, keep_cache=args.keep_cache)
+        if not items:
+            continue
+        files_meta = []
+        for it in items:
+            files_meta.append({
+                'name': it['name'],
+                'abi': it['abi'],
+                'kind': 'platform-tools',
+                'native_binaries_from': it['native_binaries_from'],
+                'size': it['size'],
+                'sha256': it['sha256'],
+                'url': 'https://github.com/{}/releases/download/platform-tools/{}'.format(
+                    args.repo, it['name']),
+            })
+        pt_summary.append({
+            'version': ver,
+            'release_tag': 'platform-tools',
+            'display_name': all_pt[ver]['display_name'],
+            'files': files_meta,
+        })
+
+    if skipped_pt:
+        print('Skipped {} already-published platform-tools version(s)'.format(skipped_pt), flush=True)
+
+    if pt_summary:
+        merged_pt = {}
+        old_pt = load_json_if_exists(args.existing_platform_tools)
+        for item in old_pt.get('platform_tools', []):
+            if item.get('version'):
+                merged_pt[str(item['version'])] = item
+        for ver_k, item in existing_pt_map.items():
+            merged_pt.setdefault(ver_k, item)
+        for item in pt_summary:
+            merged_pt[str(item['version'])] = item
+
+        pt_idx = {
+            'schema': 1,
+            'kind': 'platform-tools',
+            'release_tag': 'platform-tools',
+            'repository': args.repo,
+            'platform_tools': sorted(merged_pt.values(), key=lambda x: version_tuple(x['version']), reverse=True),
+        }
+        (out_dir / 'platform-tools' / 'index.json').write_text(
+            json.dumps(pt_idx, indent=2) + '\n', encoding='utf-8'
+        )
+        (out_dir / 'platform-tools-summary.json').write_text(
+            json.dumps(pt_idx, indent=2) + '\n', encoding='utf-8'
+        )
+
+    # 3. Repack slim platforms
     plat_summary = []
     skipped_plat = 0
     for api in plat_apis:
@@ -916,7 +1362,7 @@ def main():
             json.dumps(plat_idx, indent=2) + '\n', encoding='utf-8'
         )
 
-    # 3. Repack pure-Java cmdline-tools
+    # 4. Repack pure-Java cmdline-tools
     cmd_summary = []
     skipped_cmd = 0
     for ver in cmd_versions:
