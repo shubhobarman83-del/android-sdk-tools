@@ -700,6 +700,56 @@ def patch_legacy_cmake_sources(workdir):
                 e2fs_cmake.write_text(updated, encoding='utf-8')
                 print('Patched platform-tools/e2fsprogs.cmake: added lib/support/devname.c to libext2_quota', flush=True)
 
+    # 3d. platform-tools/fastboot.cmake: add AOSP 14+ fastboot/libfsmgr sources
+    #     (task.cpp, storage.cpp, super_flash_helper.cpp, filesystem.cpp,
+    #     builder.cpp, super_layout_builder.cpp, property_fetcher.cpp) when
+    #     present on disk (fixes 34.0.3 bin/fastboot undefined FlashTask /
+    #     ConnectedDevicesStorage symbols).
+    fb_cmake = workdir / 'platform-tools/fastboot.cmake'
+    fb_src_dir = workdir / 'src/core/fastboot'
+    if fb_cmake.is_file() and fb_src_dir.is_dir():
+        text = fb_cmake.read_text(encoding='utf-8', errors='replace')
+        updated = text
+        added_fb = []
+        for fname in ('filesystem.cpp', 'h2h_workaround.cpp', 'storage.cpp', 'super_flash_helper.cpp', 'task.cpp'):
+            if (fb_src_dir / fname).is_file() and fname not in updated:
+                added_fb.append(fname)
+        if added_fb:
+            inject_fb = '\n'.join('    ${SRC}/core/fastboot/' + f for f in added_fb)
+            updated, _ = re.subn(
+                r'(add_executable\(\s*fastboot\b[^\n]*)',
+                lambda m, ins=inject_fb: m.group(1) + '\n' + ins,
+                updated,
+                count=1,
+            )
+
+        # Only augment libfsmgr when AOSP 14+ fastboot task.cpp or super_layout_builder.cpp is present
+        liblp_rel = 'core/fs_mgr/liblp' if '${SRC}/core/fs_mgr/liblp' in updated else 'fs_mgr/liblp'
+        liblp_dir = workdir / 'src' / liblp_rel
+        added_lp = []
+        if liblp_dir.is_dir() and ((fb_src_dir / 'task.cpp').is_file() or (liblp_dir / 'super_layout_builder.cpp').is_file()):
+            for fname in ('builder.cpp', 'property_fetcher.cpp', 'super_layout_builder.cpp'):
+                if (liblp_dir / fname).is_file() and fname not in updated:
+                    added_lp.append(fname)
+            if added_lp:
+                inject_lp = '\n'.join('    ${SRC}/' + liblp_rel + '/' + f for f in added_lp)
+                updated, _ = re.subn(
+                    r'(add_library\(\s*libfsmgr\s+STATIC[^\n]*)',
+                    lambda m, ins=inject_lp: m.group(1) + '\n' + ins,
+                    updated,
+                    count=1,
+                )
+            if 'target_link_libraries(libfsmgr' not in updated:
+                updated = updated.rstrip() + '\ntarget_link_libraries(libfsmgr PUBLIC fmt::fmt)\n'
+            storage_lit_rel = 'core/fs_mgr/libstorage_literals' if liblp_rel.startswith('core/') else 'fs_mgr/libstorage_literals'
+            if (workdir / 'src' / storage_lit_rel).is_dir() and 'libstorage_literals' not in updated:
+                updated = updated.rstrip() + '\ntarget_include_directories(fastboot PRIVATE ${SRC}/' + storage_lit_rel + ')\n'
+
+        if updated != text:
+            fb_cmake.write_text(updated, encoding='utf-8')
+            print('Patched platform-tools/fastboot.cmake: fastboot+={}, libfsmgr+={}'.format(
+                added_fb, added_lp), flush=True)
+
     # 4. For modern build.py trees (e.g. 36.0.0 where build.py uses --toolchain
     #    and expects bin/<subdir>/<tool>), ensure CMake outputs into bin/<subdir>/.
     #    Legacy build.py (33.0.3 / 34.0.3 / 35.0.2) expects its own layout for
