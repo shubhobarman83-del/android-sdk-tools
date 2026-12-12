@@ -5,8 +5,8 @@
     "armeabi-v7a"
   ],
   "google_repository_xml": "https://dl.google.com/android/repository/repository2-3.xml",
-  "default_build_tools_min_major": 28,
-  "default_platforms_min_api": 21,
+  "default_build_tools_min_major": 17,
+  "default_platforms_min_api": 7,
   "versions": [
     {
       "version": "37.0.0",

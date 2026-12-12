@@ -256,7 +256,7 @@ def parse_google_repository(xml_source):
     return build_tools, platforms
 
 
-def select_build_tools_versions(all_bt, spec, min_major=28):
+def select_build_tools_versions(all_bt, spec, min_major=17):
     spec = (spec or 'all-major').strip()
     if spec.lower() in ('none', 'skip', 'false', ''):
         return []
@@ -309,7 +309,7 @@ def select_build_tools_versions(all_bt, spec, min_major=28):
     return sorted(selected, key=version_tuple, reverse=True)
 
 
-def select_platform_apis(all_platforms, spec, min_api=21):
+def select_platform_apis(all_platforms, spec, min_api=7):
     spec = (spec or '21-latest').strip()
     if spec.lower() in ('none', 'skip', 'false', ''):
         return []
@@ -439,8 +439,8 @@ def should_skip_bt_entry(rel):
         return True
     if rel.startswith(STRIP_BT_PREFIXES):
         return True
-    # Drop x86_64 shared libraries in lib/ while keeping all .jar files
-    if rel.startswith('lib/') and rel.endswith('.so'):
+    # Drop any x86_64 shared libraries in Google's Linux zip while keeping all .jar files
+    if rel.endswith('.so'):
         return True
     return False
 
@@ -632,6 +632,8 @@ def main():
     parser.add_argument('--repo', required=True, help='GitHub owner/repository for download URLs')
     parser.add_argument('--out-dir', default='repacked', help='output directory')
     parser.add_argument('--cache-dir', default='.repack-cache', help='temporary download cache')
+    parser.add_argument('--existing-platforms', default='',
+                        help='optional existing platforms/index.json to merge with on partial runs')
     parser.add_argument('--keep-cache', action='store_true', help='retain raw Google zips after repacking')
     args = parser.parse_args()
 
@@ -711,12 +713,26 @@ def main():
         })
 
     if plat_summary:
+        merged_plats = {}
+        if args.existing_platforms:
+            ep = Path(args.existing_platforms)
+            if ep.is_file():
+                try:
+                    old_data = json.loads(ep.read_text(encoding='utf-8'))
+                    for item in old_data.get('platforms', []):
+                        if item.get('api') is not None:
+                            merged_plats[str(item['api'])] = item
+                except (json.JSONDecodeError, OSError):
+                    pass
+        for item in plat_summary:
+            merged_plats[str(item['api'])] = item
+
         plat_idx = {
             'schema': 1,
             'kind': 'platforms',
             'release_tag': 'platforms',
             'repository': args.repo,
-            'platforms': sorted(plat_summary, key=lambda x: version_tuple(x['api']), reverse=True),
+            'platforms': sorted(merged_plats.values(), key=lambda x: version_tuple(x['api']), reverse=True),
         }
         (out_dir / 'platforms' / 'index.json').write_text(
             json.dumps(plat_idx, indent=2) + '\n', encoding='utf-8'
